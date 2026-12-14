@@ -43,5 +43,5 @@ console.log(state.eligible()); // ['publish']，等待宿主再次选择
 | 手动观察调度 | [工作流命令与观察点](workflows/README.md)涵盖重复回执、策略等待和在途恢复 |
 | 理解宿主与内核的分工 | [被动调度](docs/decisions/261214-keep-scheduling-in-passive-state.md)、[在线改图](docs/decisions/261214-rebuild-for-dynamic-graphs.md)、[状态增量与预演](docs/decisions/261214-return-state-deltas-to-host.md) |
 | 查已采用的索引设计 | [双向稀疏索引](docs/decisions/261214-share-sparse-relation-index.md)负责关系反查，[有序就绪索引](docs/decisions/261214-derive-ordered-ready-index.md)加速选择 |
-| 比较实验方案 | [动态准入调查](docs/investigations/261214-survey-dynamic-admission.md)汇总原型的操作计数、反例和前序实验 |
+| 评估候选优化 | [动态准入综合实验](docs/investigations/261214-integrate-admission.md)说明何时能跳过整组等待项、何时仍须逐项检查。实验原型仅供复核 |
 | 回查历史依据 | [接口走查（8a788a4）](docs/resources/state-walkthrough.md)、[vibe-check 来源与反例](docs/resources/vibe-check.md) |

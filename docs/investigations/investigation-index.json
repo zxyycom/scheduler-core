@@ -88,6 +88,33 @@
       ],
       "title": "按阻塞原因只比较队首：收益、反例与接入条件"
     },
+    "261214-integrate-admission": {
+      "formedAt": "2026-12-14T10:05:25Z",
+      "name": "integrate-admission",
+      "question": "按阻塞原因登记、延迟复查和共享队首能省下哪些候选检查，又会增加多少索引维护？",
+      "relations": [
+        {
+          "summary": "联合计量阻塞复查与分组维护并核对真实状态操作",
+          "target": "261214-survey-dynamic-admission",
+          "type": "补充"
+        }
+      ],
+      "resourceIds": [
+        "261214-integrate-admission/isolation.mjs",
+        "261214-integrate-admission/measurements.md",
+        "261214-integrate-admission/prototype.mjs",
+        "261214-integrate-admission/run.mjs",
+        "261214-integrate-admission/scenarios.mjs"
+      ],
+      "sourcePath": "261214-integrate-admission.md",
+      "tags": [
+        "admission",
+        "algorithm-complexity",
+        "dynamic-graph",
+        "scheduling"
+      ],
+      "title": "动态准入综合实验：何时可以跳过整组等待任务"
+    },
     "261214-measure-quota-pruning": {
       "formedAt": "2026-12-14T07:29:23Z",
       "name": "measure-quota-pruning",
@@ -152,6 +179,7 @@
       "261214-compare-scheduler-algorithm-costs": "sha256:dda2ff4a176a573684ad71f975353a7b554682546455fc0811dcc5f943dad025",
       "261214-count-stable-requires": "sha256:724cce8c06bf1fb57f5f102a76c34df6f39a392174a50bf7ee8134304f2d3dfb",
       "261214-evaluate-waiting-queue-heads": "sha256:43adfecc6eb2e3d1449ea697ca4fde45c6397ae4ce3361c5aee2e7a9c8082fd2",
+      "261214-integrate-admission": "sha256:6477af1ae23cacd4e465e4277e46126ab043111637e06150ecf9ceba16831a24",
       "261214-measure-quota-pruning": "sha256:948bfa4d214d396b04507be982b7359f1888637af8b1b0d3bf6b1c2b32b71448",
       "261214-survey-dynamic-admission": "sha256:6e0c821f6f855d5e5093b1b11ebc486a5f91e9304326351c99720013d3b5d415"
     },
