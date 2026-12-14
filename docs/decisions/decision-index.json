@@ -5,7 +5,7 @@
   "metadata": {},
   "sourceRevision": {
     "entries": {
-      "261214-defer-blocked-candidates": "sha256:a84501fdbdd0bc19693641f76dc735b2ea49de722be8d8e63689d1300ca9ab99",
+      "261214-defer-blocked-candidates": "sha256:6868f2a2f3274afd9e58c2bfa80fa4e1e0613cda6cf9d9c8a274662a75e8db05",
       "261214-derive-ordered-ready-index": "sha256:9bb1e3923f18e6968c720175f98028bc8af87a92311297014d4112ae4ae367d0",
       "261214-keep-scheduling-in-passive-state": "sha256:33a4bc92de8d863c0ba425d18bec79e5d80d66a149ef5094a163a0c4e9b3cd9e",
       "261214-observe-host-workflows-on-demand": "sha256:2651dc013c34cfcc5d34ec099776983ed7bdc5a5645a7ce232a8e65d35eaa758",

@@ -19,10 +19,12 @@ state.setCondition('A', true);
 pick(state, 'A 开启，额度 0');
 state.setLimit('submit', 2);
 const preview = state.select(undefined, { preview: true });
-console.log('额度 2，预演选中', preview?.change.kind === 'running' ? preview.change.id : null);
+if (!preview) throw new Error('两项均满足额度，但选择预演为空，无法比较优先级');
+if (preview.change.kind !== 'running') throw new Error(`选择预演返回了意外的变更：${preview.change.kind}`);
+console.log('额度 2，预演选中', preview.change.id, '实际在途', state.usage().running);
 state.setLimit('submit', 1);
 const sent = pick(state, '额度降至 1');
-if (!sent) throw new Error('未取得在途票据，无法对比改锁和等待回收');
+if (sent?.id !== 'small') throw new Error('未取得 small 的票据，无法对比改锁和等待回收');
 
 const expanded = 3;
 state.setLimit('submit', expanded);

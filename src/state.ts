@@ -516,7 +516,7 @@ export class State {
     return this.#maxParallel !== null && this.#running.size >= this.#maxParallel;
   }
 
-  #available(name: string) {
+  #quotaBalance(name: string) {
     const { limit, used } = this.#pools.get(name)!;
     return limit - used;
   }
@@ -525,7 +525,7 @@ export class State {
     for (const name of task.requires) if (!this.#conditions.get(name)) return { kind: "condition", name };
     for (const name of task.mutex) if (this.#locks.has(name)) return { kind: "mutex", name };
     for (const [name, amount] of Object.entries(task.uses)) {
-      if (amount > this.#available(name)) return { kind: "quota", name, amount };
+      if (amount > this.#quotaBalance(name)) return { kind: "quota", name, amount };
     }
     return null;
   }
@@ -548,7 +548,7 @@ export class State {
       if (this.#full()) return empty;
       let selected: Entry | undefined;
       if (policy === undefined) {
-        selected = this.#ready.first(entry => this.#blocker(entry), name => this.#available(name));
+        selected = this.#ready.first(entry => this.#blocker(entry), name => this.#quotaBalance(name));
       } else {
         const candidates = this.#eligible();
         if (!candidates.length) return empty;

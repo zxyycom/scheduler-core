@@ -8,11 +8,11 @@ export type Blocker =
   | { kind: "condition" | "mutex"; name: string }
   | { kind: "quota"; name: string; amount: number };
 
-// Only a group's head competes in the active heap. A waiting node instead
-// occupies one slot, keyed by demand or by the group itself on collision.
-type Position = { at: number; wait: { bucket: Bucket; slot: number | Group } | null };
-type Item = Position & { entry: Entry; group: Group | null };
-type Group = Position & { members: Item[]; common: Set<string> };
+// A linked node is either in the active heap (null), in a waiting bucket,
+// or in a group. Only individual items can belong to a group.
+type Wait = { bucket: Bucket; slot: number | Group };
+type Item = { entry: Entry; at: number; location: Group | Wait | null };
+type Group = { members: Item[]; common: Set<string>; at: number; location: Wait | null };
 type Node = Item | Group;
 type Bucket = {
   kind: Blocker["kind"];
@@ -51,14 +51,14 @@ function place<T extends Node>(heap: T[], index: number, item: T) {
   put(index, item);
 }
 
-function detach<T extends Node>(heap: T[], node: T) {
+function detach<T extends Node>(heap: T[], index: number) {
+  heap[index]!.at = -1;
   const last = heap.pop()!;
-  if (node.at < heap.length) place(heap, node.at, last);
-  node.at = -1;
+  if (index < heap.length) place(heap, index, last);
 }
 
-function predicate(kind: Blocker["kind"], name: string, amount = 0) {
-  return `${kind}:${amount}:${name}`;
+function declarationKey(reason: Blocker) {
+  return reason.kind === "quota" ? `quota:${reason.amount}:${reason.name}` : `${reason.kind}:${reason.name}`;
 }
 
 // Intersect only on arrival. Departures cannot invalidate a shared predicate;
@@ -66,15 +66,16 @@ function predicate(kind: Blocker["kind"], name: string, amount = 0) {
 function join(item: Item, group?: Group): Group {
   const { task } = item.entry;
   const common = new Set<string>();
-  const consider = (key: string) => {
+  const consider = (reason: Blocker) => {
+    const key = declarationKey(reason);
     if (!group || group.common.has(key)) common.add(key);
   };
-  for (const name of task.requires) consider(predicate("condition", name));
-  for (const name of task.mutex) consider(predicate("mutex", name));
-  for (const [name, amount] of Object.entries(task.uses)) consider(predicate("quota", name, amount));
+  for (const name of task.requires) consider({ kind: "condition", name });
+  for (const name of task.mutex) consider({ kind: "mutex", name });
+  for (const [name, amount] of Object.entries(task.uses)) consider({ kind: "quota", name, amount });
   if (group) group.common = common;
-  else group = { at: -1, wait: null, members: [], common };
-  item.group = group;
+  else group = { at: -1, location: null, members: [], common };
+  item.location = group;
   place(group.members, group.members.length, item);
   return group;
 }
@@ -141,7 +142,7 @@ export class Ready {
   }
 
   #insert(entry: Entry) {
-    const item: Item = { entry, at: -1, group: null, wait: null };
+    const item: Item = { entry, at: -1, location: null };
     this.#items.set(entry.task.id, item);
     place(this.#active, this.#active.length, item);
   }
@@ -151,19 +152,18 @@ export class Ready {
     if (bucket) this.#dirty.add(bucket);
   }
 
-  #withdraw(node: Node) {
-    if ("group" in node && node.group) {
-      const group = node.group;
-      const wasHead = node.at === 0;
-      node.group = null;
-      detach(group.members, node);
+  #withdraw(node: Node): void {
+    const { location, at } = node;
+    node.location = null;
+    if (!location) return detach(this.#active, at);
+    if ("members" in location) {
+      const group = location;
+      detach(group.members, at);
       if (!group.members.length) this.#withdraw(group);
-      else if (wasHead && !group.wait) place(this.#active, group.at, group);
+      else if (at === 0 && !group.location) place(this.#active, group.at, group);
       return;
     }
-    if (!node.wait) return detach(this.#active, node);
-    const { bucket, slot } = node.wait;
-    node.wait = null;
+    const { bucket, slot } = location;
     bucket.nodes.delete(slot);
     if (!bucket.nodes.size) {
       this.#waiting[bucket.kind].delete(bucket.name);
@@ -179,53 +179,50 @@ export class Ready {
       bucket = { kind, name, nodes: new Map(), minimum: Infinity };
       index.set(name, bucket);
     }
-    let slot: number | Group = reason.kind === "quota" ? reason.amount : 0;
+    const demand = reason.kind === "quota" ? reason.amount : 0;
     // Removing the smallest request may weaken this bound, never strengthen it.
-    bucket.minimum = Math.min(bucket.minimum, slot);
-    const other = bucket.nodes.get(slot);
+    bucket.minimum = Math.min(bucket.minimum, demand);
+    let slot: Wait["slot"] = demand;
+    const other = bucket.nodes.get(demand);
     if (other && "members" in other) {
-      if (!("members" in node)) {
+      if ("entry" in node) {
         join(node, other);
         return;
       }
       slot = node; // Keep two existing heaps rather than copying their members.
     } else if (other) {
-      other.wait = null;
-      if (!("members" in node)) node = join(node);
+      if ("entry" in node) node = join(node);
       join(other, node);
     }
-    node.wait = { bucket, slot };
+    node.location = { bucket, slot };
     bucket.nodes.set(slot, node);
   }
 
-  #wake(available: (name: string) => number) {
+  #wake(quotaBalance: (name: string) => number) {
     for (const bucket of this.#dirty) {
-      if (bucket.kind === "quota" && available(bucket.name) < bucket.minimum) continue;
+      if (bucket.kind === "quota" && quotaBalance(bucket.name) < bucket.minimum) continue;
       this.#waiting[bucket.kind].delete(bucket.name);
       for (const node of bucket.nodes.values()) {
-        node.wait = null;
+        node.location = null;
         place(this.#active, this.#active.length, node);
       }
     }
     this.#dirty.clear();
   }
 
-  first(probe: (entry: Entry) => Blocker | null, available: (name: string) => number): Entry | undefined {
-    if (this.#dirty.size) this.#wake(available);
+  first(probe: (entry: Entry) => Blocker | null, quotaBalance: (name: string) => number): Entry | undefined {
+    if (this.#dirty.size) this.#wake(quotaBalance);
     while (this.#active.length) {
       const node = this.#active[0]!;
       const item = head(node);
       const reason = probe(item.entry);
       if (!reason) return item.entry;
-      if ("members" in node) {
-        const key = predicate(reason.kind, reason.name, reason.kind === "quota" ? reason.amount : 0);
-        if (!node.common.has(key)) {
-          this.#withdraw(item);
-          this.#park(item, reason);
-          continue;
-        }
+      if ("members" in node && !node.common.has(declarationKey(reason))) {
+        this.#withdraw(item);
+        this.#park(item, reason);
+        continue;
       }
-      detach(this.#active, node);
+      detach(this.#active, 0);
       this.#park(node, reason);
     }
     return undefined;

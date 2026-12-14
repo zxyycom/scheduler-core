@@ -40,9 +40,8 @@ console.log(state.eligible()); // ['publish']，等待宿主再次选择
 
 | 目的 | 阅读入口 |
 | --- | --- |
-| 手动观察调度 | [工作流命令与观察点](workflows/README.md)涵盖重复回执、策略等待、[调额与改锁](workflows/admission.ts)和在途恢复 |
+| 手动观察调度 | [工作流命令与观察点](workflows/README.md)：重复回执、策略等待、调额与改锁、在途恢复 |
 | 理解宿主与内核的分工 | [被动调度](docs/decisions/261214-keep-scheduling-in-passive-state.md)、[在线改图](docs/decisions/261214-rebuild-for-dynamic-graphs.md)、[状态增量与预演](docs/decisions/261214-return-state-deltas-to-host.md) |
 | 查关系与前置进度 | [双向稀疏索引](docs/decisions/261214-share-sparse-relation-index.md)负责关系反查，[有序就绪索引](docs/decisions/261214-derive-ordered-ready-index.md)维护前置已满足的待选顺序 |
-| 读当前默认选择实现 | [State](src/state.ts)判断实时约束，[Ready](src/ready.ts)跳过仍受阻的项。见[何时可以延迟复查整组](docs/decisions/261214-defer-blocked-candidates.md) |
-| 复核实验与反例 | [动态准入综合实验](docs/investigations/261214-integrate-admission.md)对比 `6b64d92` 基线与四种原型，计数不代表当前实现 |
-| 回查历史依据 | [接口走查（8a788a4）](docs/resources/state-walkthrough.md)、[vibe-check 来源与反例](docs/resources/vibe-check.md) |
+| 理解默认选择如何跳过受阻项 | [延迟复查的条件与代价](docs/decisions/261214-defer-blocked-candidates.md)解释 [Ready](src/ready.ts) 什么时候只需检查组内第一项 |
+| 回查历史依据 | [动态准入原型对照](docs/investigations/261214-integrate-admission.md)、[接口走查（8a788a4）](docs/resources/state-walkthrough.md)、[vibe-check 来源与反例](docs/resources/vibe-check.md) |
