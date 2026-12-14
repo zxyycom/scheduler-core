@@ -1,161 +1,445 @@
-type Quotas = Readonly<Record<string, number>>;
+import {
+  definition, integer, items, name, options, readSnapshot, record, relations,
+  statusOf, unsuccessful, validateEdges, validateHistory, waiting,
+  type Definition, type Edit, type Entry, type Query, type Reason, type Relation,
+  type Snapshot, type StateOptions, type Status, type Task,
+} from "./model.ts";
 
-export type StateOptions = {
-  limits?: Quotas;
-  conditions?: Readonly<Record<string, boolean>>;
-};
-
-export type Task = {
-  id: string;
-  requires?: readonly string[];
-  uses?: Quotas;
-  dependsOn?: readonly string[];
-  observes?: readonly string[];
-};
+export type { Edit, Entry, Query, Reason, Snapshot, StateOptions, Status, Task } from "./model.ts";
 
 export type Policy = (eligible: readonly string[]) => string | null;
-export type Ticket = Readonly<{ id: string; run: number }>;
+export type Ticket = Readonly<{ id: string; run: string }>;
 
-type Pool = { free: number };
-type Claim = { pool: Pool; amount: number };
-type Pending = {
-  requires: string[];
-  uses: Claim[];
-  dependsOn: string[];
-  waitsFor: string[];
-};
+type Pool = { limit: number; used: number };
+type Bucket = Map<string, number>;
 
-function checkName(name: string) {
-  if (typeof name !== "string" || !name.trim()) {
-    throw new TypeError("Expected a non-empty name");
-  }
+function weights(task: Definition | undefined, kind: Relation): Bucket {
+  if (!task) return new Map();
+  if (kind === "uses") return new Map(Object.entries(task.uses));
+  const counts: Bucket = new Map();
+  for (const target of task[kind]) counts.set(target, (counts.get(target) ?? 0) + 1);
+  return counts;
 }
 
-function names(input: readonly string[] = []): string[] {
-  if (!Array.isArray(input)) throw new TypeError("Expected an array of names");
-  const copy = [...input];
-  copy.forEach(checkName);
-  return copy;
-}
-
-function entries<T>(input: Readonly<Record<string, T>>): [string, T][] {
-  if (!input || typeof input !== "object" || Array.isArray(input)) {
-    throw new TypeError("Expected a dictionary");
-  }
-  return Object.entries(input);
+function rank(a: Entry, b: Entry) {
+  return b.task.priority - a.task.priority || a.order - b.order;
 }
 
 export class State {
-  #conditions = new Set<string>();
+  #conditions: Map<string, boolean>;
+  #maxParallel: number | null;
   #pools = new Map<string, Pool>();
-  #outcomes = new Map<string, "open" | "succeeded" | "failed" | "blocked">();
-  #pending = new Map<string, Pending>();
-  #running = new Map<Ticket, Claim[]>();
+  #locks = new Map<string, string>();
+  #tasks = new Map<string, Entry>();
+  #retired = new Set<string>();
+  #byStatus = new Map<Status, Set<string>>();
+  #reverse = new Map<Relation, Map<string, Bucket>>();
+  #running = new Map<string, Ticket>();
   #run = 0;
-  #choosing = false;
+  #writing = false;
 
-  constructor({ limits = {}, conditions = {} }: StateOptions = {}) {
-    for (const [name, free] of entries(limits)) {
-      checkName(name);
-      if (!Number.isSafeInteger(free) || free < 0) {
-        throw new RangeError(`Invalid limit for ${name}`);
-      }
-      this.#pools.set(name, { free });
+  constructor(input: StateOptions = {}) {
+    const { limits, conditions, maxParallel } = options(input);
+    this.#maxParallel = maxParallel;
+    this.#conditions = new Map(Object.entries(conditions));
+    for (const [key, limit] of Object.entries(limits)) this.#pools.set(key, { limit, used: 0 });
+    for (const kind of relations) this.#reverse.set(kind, new Map());
+  }
+
+  // Input inspection can invoke proxy traps before any policy is called.
+  #write<T>(operation: () => T): T {
+    if (this.#writing) throw new Error("Cannot reenter a State mutation");
+    this.#writing = true;
+    try {
+      return operation();
+    } finally {
+      this.#writing = false;
     }
-    for (const [name, enabled] of entries(conditions)) {
-      this.setCondition(name, enabled);
-    }
   }
 
-  #assertMutable() {
-    if (this.#choosing) throw new Error("A policy cannot modify its State");
-  }
-
-  setCondition(name: string, enabled: boolean): void {
-    this.#assertMutable();
-    checkName(name);
-    if (typeof enabled !== "boolean") throw new TypeError(`Invalid condition ${name}`);
-    if (enabled) this.#conditions.add(name);
-    else this.#conditions.delete(name);
-  }
-
-  add(task: Task): void {
-    this.#assertMutable();
-    const { id, uses = {} } = task;
-    checkName(id);
-    const requires = names(task.requires);
-    const dependsOn = names(task.dependsOn);
-    const waitsFor = [...dependsOn, ...names(task.observes)];
-    const claims = entries(uses).map(([name, amount]) => {
-      const pool = this.#pools.get(name);
-      if (!pool) throw new RangeError(`Unknown quota ${name}`);
-      if (!Number.isSafeInteger(amount) || amount <= 0) {
-        throw new RangeError(`Invalid quota request for ${name}`);
-      }
-      return { pool, amount };
+  setCondition(key: string, enabled: boolean): void {
+    this.#write(() => {
+      if (typeof enabled !== "boolean") throw new TypeError("Expected a boolean condition");
+      this.#conditions.set(name(key), enabled);
     });
+  }
 
-    if (this.#outcomes.has(id)) throw new Error(`Duplicate task ${id}`);
-    // Edges point backwards, so insertion order is also a topological order.
-    for (const other of waitsFor) {
-      if (!this.#outcomes.has(other)) throw new RangeError(`Unknown task ${other}`);
+  setLimit(key: string, limit: number): void {
+    this.#write(() => {
+      this.#pools.set(name(key), { limit: integer(limit, "limit"), used: this.#pools.get(key)?.used ?? 0 });
+    });
+  }
+
+  setMaxParallel(limit: number | null): void {
+    this.#write(() => {
+      this.#maxParallel = limit === null ? null : integer(limit, "maxParallel");
+    });
+  }
+
+  #entry(id: string): Entry {
+    const entry = this.#tasks.get(id);
+    if (!entry) throw new RangeError(`Unknown task ${id}`);
+    return entry;
+  }
+
+  #status(entry: Entry, status: Status) {
+    const { id } = entry.task;
+    this.#byStatus.get(entry.status)?.delete(id);
+    let members = this.#byStatus.get(status);
+    if (!members) this.#byStatus.set(status, members = new Set());
+    members.add(id);
+    entry.status = status;
+  }
+
+  #index(id: string, old?: Definition, next?: Definition) {
+    for (const [kind, index] of this.#reverse) {
+      const before = weights(old, kind);
+      const after = weights(next, kind);
+      for (const target of before.keys()) {
+        if (after.has(target)) continue;
+        const bucket = index.get(target)!;
+        bucket.delete(id);
+        if (!bucket.size) index.delete(target);
+      }
+      for (const [target, count] of after) {
+        if (before.get(target) === count) continue;
+        let bucket = index.get(target);
+        if (!bucket) index.set(target, bucket = new Map());
+        bucket.set(id, count);
+      }
     }
-    this.#outcomes.set(id, "open");
-    this.#pending.set(id, { requires, uses: claims, dependsOn, waitsFor });
+  }
+
+  #checkQuotas(task: Definition) {
+    for (const key of Object.keys(task.uses)) {
+      if (!this.#pools.has(key)) throw new RangeError(`Unknown quota ${key} on ${task.id}`);
+    }
+  }
+
+  #checkReferences(removed: Set<string>, changes?: Map<string, Definition>) {
+    for (const id of removed) {
+      const refs = new Set<string>();
+      for (const kind of ["dependsOn", "observes"] as const) {
+        for (const source of this.#reverse.get(kind)!.get(id)?.keys() ?? []) {
+          if (!removed.has(source) && !changes?.has(source)) refs.add(source);
+        }
+      }
+      if (refs.size) throw new Error(`${id} still referenced by ${[...refs].join(", ")}`);
+    }
+  }
+
+  #drop(ids: Set<string>) {
+    for (const id of ids) {
+      const entry = this.#entry(id);
+      this.#index(id, entry.task);
+      this.#byStatus.get(entry.status)!.delete(id);
+      this.#tasks.delete(id);
+      this.#retired.add(id);
+    }
+  }
+
+  add(task: Task) {
+    return this.edit({ add: [task] });
+  }
+
+  edit(input: Edit) {
+    return this.#write(() => this.#edit(input));
+  }
+
+  // A patch replaces only its supplied fields; a supplied list or quota table is complete.
+  #edit(input: Edit) {
+    const { add = [], update = [], remove = [] } = record(input, ["add", "update", "remove"]);
+    const removed = this.#targets(remove, true);
+    const changes = new Map<string, Definition>();
+    for (const item of items(add)) {
+      const task = definition(item);
+      if (changes.has(task.id) || this.#tasks.has(task.id) || this.#retired.has(task.id)) {
+        throw new Error(`Duplicate task ${task.id}`);
+      }
+      changes.set(task.id, task);
+    }
+    for (const item of items(update)) {
+      const patch = record(item);
+      const id = name(patch.id);
+      const entry = this.#entry(id);
+      if (removed.has(id) || changes.has(id)) throw new Error(`Conflicting edits for ${id}`);
+      if (!waiting(entry.status)) throw new Error(`Cannot edit ${entry.status} task ${id}`);
+      changes.set(id, definition(patch, entry.task));
+    }
+    for (const task of changes.values()) this.#checkQuotas(task);
+    this.#checkReferences(removed, changes);
+    validateEdges(changes, this.#tasks, removed);
+
+    this.#drop(removed);
+    for (const [id, task] of changes) {
+      const previous = this.#tasks.get(id);
+      this.#index(id, previous?.task, task);
+      if (previous) previous.task = task;
+      else {
+        const order = this.#tasks.size + this.#retired.size + 1;
+        const entry: Entry = { task, order, status: "pending", run: null };
+        this.#tasks.set(id, entry);
+        this.#status(entry, "pending");
+      }
+    }
+    const blocked = this.#propagate(changes.keys());
+    return { changed: [...changes.keys()], removed: [...removed], blocked };
+  }
+
+  #targets(input: unknown, pendingOnly: boolean) {
+    const values = items(input).map(name);
+    const ids = new Set(values);
+    if (ids.size !== values.length) throw new Error("Duplicate target ID");
+    for (const id of ids) {
+      const { status } = this.#entry(id);
+      if (pendingOnly && !waiting(status)) throw new Error(`Cannot modify ${status} task ${id}`);
+    }
+    return ids;
+  }
+
+  cleanup(ids: readonly string[]) {
+    return this.#write(() => {
+      const removed = this.#targets(ids, false);
+      for (const id of removed) {
+        const { status } = this.#entry(id);
+        if (waiting(status) || status === "running") throw new Error(`Task ${id} is not terminal`);
+      }
+      this.#checkReferences(removed);
+      this.#drop(removed);
+      return [...removed];
+    });
+  }
+
+  #pause(ids: readonly string[], status: "pending" | "paused") {
+    return this.#write(() => {
+      const changed: string[] = [];
+      for (const id of this.#targets(ids, true)) {
+        const entry = this.#entry(id);
+        if (entry.status === status) continue;
+        this.#status(entry, status);
+        changed.push(id);
+      }
+      return changed;
+    });
+  }
+
+  pause(ids: readonly string[]) { return this.#pause(ids, "paused"); }
+  resume(ids: readonly string[]) { return this.#pause(ids, "pending"); }
+
+  stop(ids: readonly string[]) {
+    return this.#write(() => {
+      const stopped: string[] = [];
+      const running: string[] = [];
+      // Stop the entire target set before cascading into other dependants.
+      for (const id of this.#targets(ids, false)) {
+        const entry = this.#entry(id);
+        if (entry.status === "running") running.push(id);
+        if (!waiting(entry.status)) continue;
+        this.#status(entry, "stopped");
+        stopped.push(id);
+      }
+      return { stopped, running, blocked: this.#propagate(stopped) };
+    });
+  }
+
+  #propagate(seeds: Iterable<string>) {
+    const queue: string[] = [];
+    const blocked: string[] = [];
+    const block = (entry: Entry) => {
+      this.#status(entry, "blocked");
+      blocked.push(entry.task.id);
+      queue.push(entry.task.id);
+    };
+    for (const id of seeds) {
+      const entry = this.#entry(id);
+      if (unsuccessful(entry.status)) queue.push(id);
+      else if (waiting(entry.status) && entry.task.dependsOn.some(key => unsuccessful(this.#entry(key).status))) {
+        block(entry);
+      }
+    }
+    for (const id of queue) {
+      for (const source of this.#reverse.get("dependsOn")!.get(id)?.keys() ?? []) {
+        const entry = this.#entry(source);
+        if (waiting(entry.status)) block(entry);
+      }
+    }
+    return blocked;
+  }
+
+  get(id: string): Entry | null {
+    const entry = this.#tasks.get(id);
+    return entry ? { ...entry } : null;
+  }
+
+  #matching(query: Query): Iterable<string> {
+    const filters = record(query, ["status", ...relations]);
+    const groups: (Set<string> | Bucket)[] = [];
+    for (const [kind, index] of this.#reverse) {
+      if (kind in filters) groups.push(index.get(name(filters[kind])) ?? new Set<string>());
+    }
+    if ("status" in filters) groups.push(this.#byStatus.get(statusOf(filters.status)) ?? new Set<string>());
+    if (!groups.length) return this.#tasks.keys();
+    groups.sort((a, b) => a.size - b.size);
+    const [first, ...others] = groups;
+    if (!others.length) return first!.keys();
+    return [...first!.keys()].filter(id => others.every(group => group.has(id)));
+  }
+
+  query(filter: Query = {}): string[] {
+    return [...this.#matching(filter)].map(id => this.#entry(id)).sort(rank).map(entry => entry.task.id);
+  }
+
+  count(filter: Query = {}): number {
+    let total = 0;
+    for (const _ of this.#matching(filter)) total++;
+    return total;
+  }
+
+  usage() {
+    return {
+      running: this.#running.size,
+      maxParallel: this.#maxParallel,
+      quotas: Object.fromEntries([...this.#pools].map(([key, pool]) => [key, { ...pool }] as const)),
+      mutex: Object.fromEntries(this.#locks),
+    };
+  }
+
+  *#reasons(entry: Entry): Generator<Reason> {
+    const { task, status } = entry;
+    if (status !== "pending") yield { kind: "status", status };
+    if (!waiting(status) && status !== "blocked") return;
+    for (const kind of ["dependsOn", "observes"] as const) {
+      for (const id of new Set(task[kind])) {
+        const other = this.#entry(id).status;
+        if (waiting(other) || other === "running" || (kind === "dependsOn" && unsuccessful(other))) {
+          yield { kind, id, status: other };
+        }
+      }
+    }
+    if (status === "blocked") return;
+    for (const key of new Set(task.requires)) {
+      if (!this.#conditions.get(key)) yield { kind: "condition", name: key };
+    }
+    if (this.#maxParallel !== null && this.#running.size >= this.#maxParallel) {
+      yield { kind: "global", used: this.#running.size, limit: this.#maxParallel };
+    }
+    for (const key of new Set(task.mutex)) {
+      const owner = this.#locks.get(key);
+      if (owner !== undefined) yield { kind: "mutex", name: key, owner };
+    }
+    for (const [key, amount] of Object.entries(task.uses)) {
+      const { limit, used } = this.#pools.get(key)!;
+      if (amount > limit - used) yield { kind: "quota", name: key, used, limit, amount };
+    }
+  }
+
+  diagnose(id: string): Reason[] {
+    return [...this.#reasons(this.#entry(id))];
+  }
+
+  #candidates(firstOnly: boolean): Entry[] {
+    const candidates: Entry[] = [];
+    for (const id of this.#byStatus.get("pending") ?? []) {
+      const entry = this.#entry(id);
+      if (firstOnly && candidates[0] && rank(entry, candidates[0]) >= 0) continue;
+      if (!this.#reasons(entry).next().done) continue;
+      if (firstOnly) candidates[0] = entry;
+      else candidates.push(entry);
+    }
+    return firstOnly ? candidates : candidates.sort(rank);
+  }
+
+  eligible(): string[] {
+    return this.#candidates(false).map(entry => entry.task.id);
   }
 
   select(policy?: Policy): Ticket | null {
-    this.#assertMutable();
-    const eligible: string[] = [];
-    for (const [id, task] of this.#pending) {
-      // Propagate failure before checking gates, even for a closed branch.
-      if (task.dependsOn.some(other => {
-        const outcome = this.#outcomes.get(other);
-        return outcome === "failed" || outcome === "blocked";
-      })) {
-        this.#outcomes.set(id, "blocked");
-        this.#pending.delete(id);
-        continue;
+    return this.#write(() => {
+      const candidates = this.#candidates(policy === undefined);
+      let selected = candidates[0];
+      if (!selected) return null;
+      if (policy !== undefined) {
+        const id = policy(Object.freeze(candidates.map(entry => entry.task.id)));
+        if (id === null) return null;
+        const choice = candidates.find(entry => entry.task.id === id);
+        if (!choice) throw new RangeError("Policy must return an eligible ID or null");
+        selected = choice;
       }
-      if (task.waitsFor.some(other => this.#outcomes.get(other) === "open")) continue;
-      if (task.requires.some(name => !this.#conditions.has(name))) continue;
-      if (task.uses.some(({ pool, amount }) => pool.free < amount)) continue;
-      if (policy === undefined) return this.#claim(id, task);
-      eligible.push(id);
-    }
-
-    if (policy === undefined || eligible.length === 0) return null;
-    this.#choosing = true;
-    try {
-      const id = policy(Object.freeze(eligible));
-      if (id === null) return null;
-      const task = this.#pending.get(id);
-      if (!task || !eligible.includes(id)) {
-        throw new RangeError("Policy must return an eligible ID or null");
-      }
-      return this.#claim(id, task);
-    } finally {
-      this.#choosing = false;
-    }
+      const sequence = integer(this.#run + 1, "run", 1);
+      const run = `${sequence}:${crypto.randomUUID()}`;
+      this.#run = sequence;
+      selected.run = run;
+      this.#status(selected, "running");
+      return this.#occupy(selected.task, run);
+    });
   }
 
-  #claim(id: string, task: Pending): Ticket {
-    const ticket = Object.freeze({ id, run: ++this.#run });
-    for (const { pool, amount } of task.uses) pool.free -= amount;
-    this.#pending.delete(id);
-    this.#running.set(ticket, task.uses);
+  #occupy(task: Definition, run: string): Ticket {
+    const ticket = Object.freeze({ id: task.id, run });
+    for (const key of new Set(task.mutex)) {
+      if (this.#locks.has(key)) throw new Error(`Conflicting holders for mutex ${key}`);
+      this.#locks.set(key, task.id);
+    }
+    for (const [key, amount] of Object.entries(task.uses)) {
+      const pool = this.#pools.get(key)!;
+      pool.used = integer(pool.used + amount, `occupancy of ${key}`);
+    }
+    this.#running.set(task.id, ticket);
     return ticket;
   }
 
-  // Ticket identity keeps equal id/run pairs from different states separate.
+  ticket(id: string, run: string): Ticket | null {
+    const ticket = this.#running.get(id);
+    return ticket && ticket.run === run ? ticket : null;
+  }
+
   settle(ticket: Ticket, ok = true): boolean {
-    this.#assertMutable();
-    const uses = this.#running.get(ticket);
-    if (!uses) return false;
-    if (typeof ok !== "boolean") throw new TypeError("Expected a boolean outcome");
-    this.#running.delete(ticket);
-    for (const { pool, amount } of uses) pool.free += amount;
-    this.#outcomes.set(ticket.id, ok ? "succeeded" : "failed");
-    return true;
+    return this.#write(() => {
+      if (!ticket || this.#running.get(ticket.id) !== ticket) return false;
+      if (typeof ok !== "boolean") throw new TypeError("Expected a boolean outcome");
+      const entry = this.#entry(ticket.id);
+      this.#running.delete(ticket.id);
+      for (const key of entry.task.mutex) this.#locks.delete(key);
+      for (const [key, amount] of Object.entries(entry.task.uses)) this.#pools.get(key)!.used -= amount;
+      this.#status(entry, ok ? "succeeded" : "failed");
+      if (!ok) this.#propagate([ticket.id]);
+      return true;
+    });
+  }
+
+  snapshot(): Snapshot {
+    return {
+      version: 1,
+      lastRun: this.#run,
+      retired: [...this.#retired],
+      maxParallel: this.#maxParallel,
+      limits: Object.fromEntries([...this.#pools].map(([key, pool]) => [key, pool.limit])),
+      conditions: Object.fromEntries(this.#conditions),
+      tasks: structuredClone([...this.#tasks.values()]),
+    };
+  }
+
+  static restore(input: unknown): State {
+    const { version, lastRun, retired, tasks, ...config } = readSnapshot(input);
+    const state = new State(config);
+    state.#run = lastRun;
+    state.#retired = new Set(retired);
+    const definitions = new Map(tasks.map(({ task }) => [task.id, task]));
+    const postorder = validateEdges(definitions, state.#tasks, new Set());
+    for (const entry of tasks) {
+      const { task, status } = entry;
+      state.#checkQuotas(task);
+      state.#tasks.set(task.id, entry);
+      state.#index(task.id, undefined, task);
+      state.#status(entry, status);
+      // A later limit reduction may leave the graph over capacity.
+      if (status === "running" && entry.run !== null) state.#occupy(task, entry.run);
+    }
+    validateHistory(state.#tasks, postorder);
+    return state;
+  }
+
+  fork(): State {
+    return State.restore(this.snapshot());
   }
 }

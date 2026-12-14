@@ -5,10 +5,10 @@
   "metadata": {},
   "sourceRevision": {
     "entries": {
-      "261214-keep-scheduling-in-passive-state": "sha256:86f06849b2fb06da58e33adf4e0623e61698bb7898f11f049fda26ba1f18b05c",
+      "261214-keep-scheduling-in-passive-state": "sha256:61080f9adb7e5966b9e565c41e79a30b2309eb4659e1197cac5385a79aa10293",
       "261214-observe-host-workflows-on-demand": "sha256:2fbcadea4175ce9b7b3da33acc6ebce538c60640142d60ae9bbed9f06a5c8562",
-      "261214-rebuild-for-dynamic-graphs": "sha256:9290fe1dda32c5498a471e685605a82817b151e0a3c62dd21869ede0f9921b97",
-      "261214-share-sparse-relation-index": "sha256:816e086d38e1a68be70e13eb104d477b007e638856345f990e424efbe1ab7ca4"
+      "261214-rebuild-for-dynamic-graphs": "sha256:4d79ee5aeb53f8c0bc7437390473eb0c37005b47d1f88dd241e1cdf06d7ca366",
+      "261214-share-sparse-relation-index": "sha256:0147b780041e5db3c7f4f2b17f3c0fd9cc06761277c003a3148a38844cf4418e"
     },
     "metadata": "sha256:f072a7f67ac9bc191153034906027cabefa5e80bd40e104327b177a6bf9e0d0f"
   },
@@ -69,7 +69,7 @@
       "sourcePath": "261214-share-sparse-relation-index.md",
       "title": "任务查询与调度共用一套双向稀疏索引",
       "status": "active",
-      "alignment": "unaligned",
+      "alignment": "aligned",
       "createdAt": "2026-12-14T03:47:25Z",
       "purpose": "让关系反查、批量操作、统计和调度使用一致的成员信息。",
       "background": "逐项扫描不利于反查，维护多份成员表又容易在动态改动后产生分歧。",

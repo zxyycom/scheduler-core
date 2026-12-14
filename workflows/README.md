@@ -1,6 +1,6 @@
 # 手动观察调度过程
 
-在库根目录用 Node 24 运行与问题相关的脚本。脚本打印宿主动作和选择结果，判断时对照每次发出、回收及仍在途的任务。
+在 `app/scheduler-core` 下用 Node 24 按需运行一条命令。对照下方预期读日志或打断点。脚本只模拟内存宿主，缺少继续观察所需的票据时会报错；正常退出仍需人工判断。
 
 ## 共享开关与重复回执
 
@@ -10,10 +10,19 @@
 2. 回收 A1 后应发出 B1，跳过仍关闭的 A2。
 3. 恢复 A，对比两组日志。即使重送 A1 的回执，也应等到回收 B1 后才发出 A2。若 B1 和 A2 同时在途，单看 `settle` 返回 `false` 会漏掉错派。
 
-想单看开关的作用，把关闭 A 的 `setCondition` 改为传 `true`，观察回收 A1 后谁先发出。
+把关闭 A 的 `setCondition` 改为传 `true`。回收 A1 后，先登记的 A2 应早于 B1 发出。
 
 ## 等待还是补位
 
-`node workflows/policy.ts` 从相同初态运行[两种策略](policy.ts)。S1 占满 `submit` 时，S2 不能入选，`local` 不使用该额度。关注策略拿到的候选：只有 `local` 时，策略可返回 `null` 等待，也可选它补位。回收 S1 后再看 S2 能否入选。
+`node workflows/policy.ts` 从相同初态运行[两种策略](policy.ts)。S1 占满 `submit` 时，两组策略都应只收到不占额度的 `local`。只等首选时返回 `null`，允许补位时发出 `local`。回收 S1 后，两组都应发出 S2。
 
-把 `limits.submit` 改为 `2`，观察 S2 何时进入候选；或把 `preferred` 改为 `local`，观察两种策略第一次收到候选后的选择是否仍不同。
+把 `limits.submit` 改为 `2`，S1 在途时两组就能选到 S2。也可只把 `preferred` 改为 `local`，两组此时都会选它。
+
+## 改边与在途恢复
+
+`node workflows/restore.ts` 观察[从 JSON 恢复的在途任务](restore.ts)。`source` 在途时，给原本可选的 `publish` 加上成功依赖，同时追加只等结束的 `report`。改边后两项都应等待。
+
+1. 恢复后用旧实例的票据结算应返回 `false`，`source` 仍在途。用原 `id` 和 `run` 向新实例取票。
+2. 用新票据报告 `source` 失败。结算应被受理，第一次查看候选就应只有 `report`，`publish` 已阻断。把 `succeeded` 改成 `true`，两项都应可选。
+
+这里的回执由脚本给出。实际受理、快照落盘与外部结果对账由宿主另行验证。
