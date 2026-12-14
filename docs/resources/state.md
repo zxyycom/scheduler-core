@@ -1,21 +1,34 @@
 # State 操作参考
 
-从[最短示例](../../README.md#从一次选择开始)开始。公开入口是 [src/state.ts](../../src/state.ts)，输入、返回类型及快照校验见 [src/model.ts](../../src/model.ts)。调用同步完成；无效的图变更会抛错，正常的空选与无效回执分别返回 `null` 和 `false`。
+从 [src/state.ts](../../src/state.ts) 导入 `State` 及公开类型。调用同步完成，宿主对同一实例串行操作。第一次使用见[选择与结算示例](../../README.md#从一次选择开始)。
+
+`pending` 和 `paused` 合称为**待发项**。只有 `pending` 可能入选。暂时缺少额度或等待开关不会改变任务状态。
+
+- 选中后任务进入 `running`，宿主结算后转为 `succeeded` 或 `failed`。
+- 待发项被停止时转为 `stopped`，因前置未成功而被阻断时转为 `blocked`。这两种都是终态。
 
 ## 编辑任务图
 
-`new State({ conditions, limits, maxParallel })` 的三个选项均可省略。`add(task)` 等价于 `edit({ add: [task] })`。一项任务只要求非空白字符串 `id`，其余字段按需组合：
+`new State()` 初始没有任务、开关或具名额度，全局并行数不限。可传 `{ conditions, limits, maxParallel }` 设置[初始约束](#准入与结算)。
+
+`add(task)` 等价于 `edit({ add: [task] })`。任务只必填 `id`，在同一张图中唯一。ID 和各类名称都用非空白字符串。其余字段按需组合：
 
 | 字段 | 含义 |
 | --- | --- |
 | `priority` | 安全整数，默认 `0`。较大值优先，同级按首次加入顺序 |
 | `dependsOn` | 任务 ID 数组，全部成功才可选。任一失败、停止或被阻断，待发下游转为 `blocked`，沿依赖继续传播 |
 | `observes` | 任务 ID 数组，只等全部结束，不要求成功 |
-| `requires` | 共享开关名数组，未开启的开关视为关闭 |
+| `requires` | 共享开关名数组，全部开启才可选。未定义的开关视为关闭 |
 | `mutex` | 互斥名数组，同名只能有一个在途持有者 |
 | `uses` | 额度名到正安全整数的映射。须先定义额度；申请量超过当前上限时等待 |
 
-`edit({ add, update, remove })` 可组合新增声明、带 `id` 的字段补丁与移除 ID 列表。省略字段沿用旧值，传入数组或额度表会整项替换，清空用 `[]` 或 `{}`。例如改边、提高优先级并移除旧前置：
+`edit({ add, update, remove })` 的三个列表均可省略。`add` 传新任务，`update` 传带 `id` 的字段补丁，`remove` 传 ID。只可更新或移除待发项。改优先级保留原加入顺序。
+
+更新时，省略字段表示保留原值。数组和额度表整体替换，清空分别传 `[]` 和 `{}`。直接调用 JS 时，补丁中显式传入 `undefined` 会使整组变更失败，错误指出字段路径，例如 `edit.update[0].requires`。
+
+单项追加只能引用已登记的任务。同组允许前向引用，按整组变更后的图校验，合并依赖与观察两类边查环。重复或冲突的 ID、悬空引用、环、未知额度或不允许编辑的状态会使整组抛错，原图和占用不变。
+
+例如在本库根目录运行以下示例，一次替换前置、提高优先级并移除旧前置：
 
 ```ts
 import { State } from './src/state.ts';
@@ -23,24 +36,25 @@ import { State } from './src/state.ts';
 const state = new State();
 state.add({ id: 'old' });
 state.add({ id: 'job', dependsOn: ['old'] });
-console.log(state.edit({
+const result = state.edit({
   add: [{ id: 'new' }],
   update: [{ id: 'job', dependsOn: ['new'], priority: 2 }],
   remove: ['old'],
-}));
+});
+console.log(result.removed); // ['old']
 console.log(state.query({ dependsOn: 'new' })); // ['job']
 console.log(state.eligible()); // ['new']
 ```
 
-先解析组内引用，再按最终图联合检查依赖和观察边。重复或冲突的 ID、悬空引用、环、未知额度和非法状态都会使整组被拒绝。成功返回 `{ changed, removed, blocked }`，分别列出新增或更新项、移除项和新阻断项。只有 `pending`、`paused` 可更新或移除；改优先级不改变原加入顺序。
+`add` 和 `edit` 返回 `{ changed, removed, blocked }`，分别列出新增或更新、移除和本次被阻断的任务 ID。换入已失败的前置是合法编辑，依赖它的待发项立即转为 `blocked`；只观察它结束则已满足这条关系。沿同一前置向多个下游传播阻断时，按下游的加入顺序处理。
 
 ## 控制与清理
 
-批量操作传入不重复的 ID 数组。例如 `state.pause(state.query({ status: 'pending', requires: 'A' }))` 先确定本次成员再暂停。之后追加的任务不在这批 ID 内；若要持续限制新任务，用共享开关。
+批量操作传入已登记且不重复的 ID 数组。`state.pause(state.query({ status: 'pending', requires: 'A' }))` 只暂停本次查出的成员。若要连后到任务一起限制，用 `state.setCondition('A', false)` 关闭它们共同要求的开关。
 
 | 调用 | 效果与返回 |
 | --- | --- |
-| `pause(ids)`、`resume(ids)` | 在 `pending` 和 `paused` 之间切换，返回实际变化的 ID。已在目标状态的项跳过。暂停不阻止依赖失败传播 |
+| `pause(ids)`、`resume(ids)` | 只接受待发项。在 `pending` 和 `paused` 之间切换，返回实际变化的 ID。暂停不阻止依赖失败传播 |
 | `stop(ids)` | 先将目标中的待发项一起转为 `stopped`，再向其他依赖者传播阻断。返回 `{ stopped, running, blocked }`。在途目标只列入 `running`，仍需结算；已结束项不重写 |
 | `cleanup(ids)` | 只接受终态 `succeeded`、`failed`、`blocked`、`stopped`。组外仍有依赖或观察引用则整组拒绝；成功返回已清理 ID |
 
@@ -51,37 +65,43 @@ console.log(state.eligible()); // ['new']
 | 要查什么 | 调用与结果 |
 | --- | --- |
 | 单项声明与执行 | `get(id)` 返回 `{ task, order, status, run }` 或 `null`。`run` 在未执行时为 `null` |
-| 谁引用某对象 | `query(filter)` 返回按优先级和加入顺序排列的 ID；`count(filter)` 统计同一批成员。省略筛选时包含所有未清理项 |
+| 谁引用某对象 | `query(filter)` 返回按优先级和加入顺序排列的 ID；`count(filter)` 统计同一批成员。省略筛选时包含仍在图中的所有任务，包括终态 |
 | 当前能选谁 | `eligible()` 返回按默认顺序排列的合法 ID，不占用资源 |
 | 为什么不能选 | `diagnose(id)` 返回原因数组，空数组表示此刻可选。未知 ID 抛错 |
 | 谁在占用 | `usage()` 返回在途数 `running`、全局上限 `maxParallel`、各额度的 `quotas[name].used` 与 `limit`、互斥持有者 `mutex[name]` |
 
-`filter` 可组合 `status` 和五类关系，每类关系填一个目标名，字段间取交集。例如 `query({ status: 'pending', uses: 'submit' })` 找出声明该额度的待发任务，即使额度不足也返回。重复引用不重复计数；同名开关、任务、互斥和额度分开查。
+`filter` 可组合 `status`、`dependsOn`、`observes`、`requires`、`mutex`、`uses`。每类关系填一个目标名，字段间取交集。重复引用只计一个成员；同名开关、任务、互斥和额度分开查。
+
+例如 `query({ status: 'pending', uses: 'submit' })` 命中声明该额度且未暂停的待发项。即使 `usage().quotas.submit.used` 已达到上限，查询仍会返回这些 ID，`eligible()` 则会排除它们。
 
 诊断按 `kind` 读取：`status` 给出当前状态；`dependsOn`、`observes` 给出前置 `id` 和 `status`；`condition` 给出关闭的 `name`；`mutex` 给出 `name` 和 `owner`；`global` 给出 `used`、`limit`；`quota` 另有 `name`、`amount`。可能同时出现多个原因。诊断是当下事实，不是对后续选择的预留。
 
 ## 准入与结算
 
-- `setCondition(name, enabled)` 切换布尔开关。关闭只挡新派发，不把等待者标成失败。
-- `setLimit(name, limit)` 定义或调整具名额度；`setMaxParallel(limit)` 限制所有在途任务数，包括未声明额度的任务。上限为非负安全整数，全局上限用 `null` 取消。降额不追撤，`used` 可暂时高于 `limit`。
-- `select(policy?)` 只看本次可选项。没有候选时返回 `null`；有候选时同步策略只能返回其中一个 ID 或 `null`。返回其他 ID 或重入修改当前实例会抛错。选中即进入 `running`，一次取得所有互斥和额度。
-- `settle(ticket, ok = true)` 有效时返回 `true`，转为 `succeeded` 或 `failed`，释放该执行的全部占用。若要分时释放，由宿主划分可分别结算的操作。内核不自动选择下一项。
+| 初始选项 | 运行中调整 | 影响范围 |
+| --- | --- | --- |
+| `conditions`：名称到布尔值 | `setCondition(name, enabled)` | 只影响要求该开关的后续选择。重开后可直接再选 |
+| `limits`：名称到非负安全整数 | `setLimit(name, limit)` | 定义或调整具名额度。只限制声明该额度的任务 |
+| `maxParallel`：非负安全整数或 `null` | `setMaxParallel(limit)` | 限制全部在途任务数，包括未声明额度的任务。`0` 暂停新派发，`null` 取消上限 |
+
+关闭开关或降低上限都保留在途占用，`used` 可暂时高于 `limit`。
+
+1. `select()` 默认选优先级最高的可用项，同级按加入顺序。`select(policy)` 在有候选时将本次有序、只读的候选 ID 数组交给同步策略。策略返回其中一个 ID 或 `null`；非法选择或重入修改当前实例会抛错。
+2. 无候选或策略等待时返回 `null`，不预留资源。选中时一次取得全部互斥和额度，任务进入 `running`，返回原票据 `{ id, run }`。宿主负责实际执行。
+3. `settle(ticket, ok = true)` 的 `ok` 指任务是否成功，返回值指结算是否受理。原票据首次结算返回 `true`，任务转为 `succeeded` 或 `failed`，释放该次全部占用。副本、其他实例的票据或重复回执返回 `false`，占用不变。
+
+宿主若需分时释放资源，应划分可单独结算的操作。结算后由宿主再次调用 `select()`。
 
 ## 快照与分支
 
-1. `snapshot()` 返回可 JSON 往返的版本化数据。宿主另存外部请求与执行身份的对应关系，决定何时持久化。
-2. `State.restore(data)` 从解析后的对象建立新实例，校验版本、引用、状态和执行身份，重建关系索引、互斥及额度占用。无效输入抛错，不修改原实例。
-3. 将 `run` 作为不透明字符串完整保存。`ticket(id, run)` 只返回当前实例中匹配的在途票据，否则返回 `null`。字段副本、其他实例的票据和已结算票据均不能结算。见[恢复示例](../../README.md#在途票据与恢复)。
-4. `fork()` 从当前状态建立独立分支。分支可调图、选择和假设结算，使用分支自己的票据。对同一在途项的分支结算不释放原实例的占用。宿主不要把推演结果当作真实派发。
+恢复和推演都建立新实例，保留已有在途执行的身份和占用。新实例有自己的票据。
+
+1. **保存**：`snapshot()` 返回可 JSON 往返的版本化数据。宿主另存外部请求对应的 `id` 和 `run`。`run` 是不透明字符串，应完整保存。
+2. **恢复**：`State.restore(data)` 接收解析后的对象，按[快照校验规则](../../src/model.ts)检查版本、引用、状态和执行身份，重建索引、互斥和额度占用。已执行任务要求的开关可以关闭，但必须存在于快照中；尚未执行的任务可以等待未定义的开关。无效输入抛错，原实例不变。
+3. **核对回执**：确认外部结果对应同一次执行，再用 `ticket(id, run)` 取当前实例的在途票据。找不到匹配项时返回 `null`。见[恢复示例](../../README.md#在途票据与恢复)。
+
+**独立推演**：直接调用 `fork()`，无需先保存或恢复。分支可改图、选择和假设结算。结算分支票据只释放分支的占用，宿主应将模拟结果与真实派发分开。
 
 ## 公开接口走查
 
-2026-12-14，使用 Node 24.20.0 对本地工作树中的 `State` 做内存走查。以下是观察到的中间结果，未接入真实执行器、存储或上游。
-
-| 操作 | 观察 |
-| --- | --- |
-| A 依赖同组后列的 B，A 两次要求开关 S，B、C 也要求 S，另有同名任务 S。把 A 的要求改为 T | `get` 的声明随之改变；按 S 反查从 A、B、C 变为 B、C，计数从 3 变为 2；按 T 查到 A |
-| 同组把 A 改回 S 并让 B 观察 A | 依赖与观察混合成环，整组被拒，前后快照相同，T 仍指向 A |
-| 批量暂停按 S 查出的待发项，再恢复并成功结算 B | 暂停后 S 的待发计数为零，仅同名任务 S 可选。关闭 T 时 A 仍可反查但不可选，恢复 T 后高优先级 A 排首位 |
-| A 占用一份 `submit`，上限降至零后 JSON 往返 | 恢复后仍占一份。原实例票据、字段副本、恢复实例重新取出的票据、重复交回依次得到 `false`、`false`、`true`、`false`。原实例的原票据仍可单独结算 |
-| 分支内将前置判失败，原图上停止待发项并处理在途回执 | 分支中依赖项被阻断，观察项可选，原图仍占用资源。原图单独清理被引用前置被拒，连同已结束引用者整组清理成功，旧 ID 不可复用 |
+核对实现依据见[改边、批控、恢复与分支的走查记录](state-walkthrough.md)。要自己控制回执顺序，见[手动观察调度过程](../../workflows/README.md)。

@@ -1,46 +1,51 @@
 # vibe-check 来源与反例
 
-回查旧调度器的设计背景、失败案例或代码来源时使用本页。本库取舍见[动态图重写决策](../decisions/261214-rebuild-for-dynamic-graphs.md)，可用接口见[使用说明](../../README.md)。
+本页解释 `vibe-check` 的哪些经验影响了本库，以及哪些结论只适用于旧实现。查现行调用方式见 [State 操作参考](state.md)，查本库实际观察见[公开接口走查](state-walkthrough.md)。
 
 ## 旧仓定位
 
-旧版 `@zxyycom/vibe-check@0.0.5` 的公开模拟入口是 `createAdmissionGraph`。原仓 `zxyycom/vibe-check` 的 `v0.0.5` 指向 `a2737ff47b457e178f32fa1d89b435067c39ddf1`。下列资料固定于较后的 `f43226c29838141e687167babde0eeac4de38f05`，原仓执行 `git show <提交>:<路径>` 即可回查。两版的 `src/project-run/task-scheduler/` 目录无差异，不代表整包或文档相同。
+在 `zxyycom/vibe-check` 仓库执行 `git show <提交>:<路径>`。下列路径均相对原仓根目录。
+
+- **发布版本**：`@zxyycom/vibe-check@0.0.5` 对应标签 `v0.0.5`，提交 `a2737ff47b457e178f32fa1d89b435067c39ddf1`。`src/index.ts` 导出公开模拟入口 `createAdmissionGraph`。
+- **资料版本**：本页引用的文档与附件取自较后的 `f43226c29838141e687167babde0eeac4de38f05`。两次提交的 `src/project-run/task-scheduler/` 目录相同。实验使用的代码版本另列。
 
 | 原仓入口 | 用途 |
 | --- | --- |
-| `docs/guides/simulating-admission.md` | 构造同一初态，控制 `select` 与 `settle` 的顺序，检查旧视图 |
-| `docs/development/scheduler.md` | 核对准入、强制结算及真实执行与推演的边界 |
-| `docs/testing/cases/scheduler-runtime.md` | 定位原仓用例；分开记录公开推演能观察的事实和须由宿主验证的行为 |
+| `docs/guides/simulating-admission.md` | 从同一静态图比较假设选择，检查旧视图是否保持不变 |
+| `docs/guides/scheduling.md` | 区分根并行上限、检查作用域的约束和策略主动等待 |
+| `docs/development/scheduler.md` | 查准入、强制结算与真实执行循环的分工 |
+| `docs/testing/cases/scheduler-runtime.md` | 定位旧用例，区分公开推演可观察的结果和须在宿主核对的行为 |
 
 ## 为什么改为按组校验
 
-`260805-use-static-check-task-plans-with-shared-scheduling`（`docs/decisions/archive/use-static-check-task-plans-with-shared-scheduling.md`）要求执行前验证并冻结计划。运行前知道全部任务时，这可统一预算、预检依赖和确定取消边界。后到项打破了这个前提。若新来的高优先级任务抢到原有空位，重放策略就可能推导出与宿主实际派发不同的在途集合。
+原仓归档决策 `260805-use-static-check-task-plans-with-shared-scheduling`（`docs/decisions/archive/use-static-check-task-plans-with-shared-scheduling.md`）要求执行前验证并冻结计划，便于统一预算、预检依赖和确定取消边界。它后来归并到同样已归档的 `260815-execute-check-scopes-through-one-task-graph`（`docs/decisions/archive/execute-check-scopes-through-one-task-graph.md`）。
 
-本库保留统一预算和图完整性，改为[校验每组变更的最终图](../decisions/261214-rebuild-for-dynamic-graphs.md)。[本库走查](state.md#公开接口走查)分别验证了同组前向引用可接受、改边引入混合环时原状态不变。
+后到任务打破了运行前已知全部任务的前提。若重建目录并重放选择，新来的高优先级项可能抢到原来的位置，推导出的在途集合就会偏离宿主实际派发。本库[保留已发出的执行，校验每组变更的最终图](../decisions/261214-rebuild-for-dynamic-graphs.md)。[改边走查](state-walkthrough.md#改边与批量控制)同时覆盖了允许同组前向引用和拒绝混合环。
 
 ## 为什么没有默认采用通用增量覆盖层
 
-`261017-evaluate-scheduler-delta-overlay-materialization`（`docs/investigations/evaluate-scheduler-delta-overlay-materialization.md`）试图先积累变化，达到阈值后再写回基础结构。旧版宽图点操作中，阈值从 8 提至 32，固化次数从 1,060 降至 258，复制的旧增量条目却从 43,724 增至 166,786。附件位于 `docs/investigations/_resources/261017-evaluate-scheduler-delta-overlay-materialization/`，可从 `README.md` 和 `metrics-node.json` 回查。
+`261017-evaluate-scheduler-delta-overlay-materialization`（`docs/investigations/evaluate-scheduler-delta-overlay-materialization.md`）基于 `313c3830aa3af33c76131614776134f6a9dc60a9`，比较先积累变化、达到阈值再写回的成本。
 
-这解释了为何[索引决策](../decisions/261214-share-sparse-relation-index.md)没有按写回次数选择通用覆盖层。旧实验不排除局部批处理的收益，也不能代替本库的性能测量。
+在 `docs/investigations/_resources/261017-evaluate-scheduler-delta-overlay-materialization/` 查 `README.md` 和 `metrics-node.json`。Node 24.18.0 的宽图点读样本（`shape=wide`、`read=point`、`n=2048`、`steps=2048`）记录如下：
+
+| 变体 | 固化次数 `operations.flushes` | 复制旧增量条目数 `operations.copiedEntries` |
+| --- | --- | --- |
+| `overlay8` | 1,060 | 43,724 |
+| `overlay32` | 258 | 166,786 |
+
+提高阈值减少了写回，却增加了复制。[索引决策](../decisions/261214-share-sparse-relation-index.md)因此要求同时考虑复制、反查与枚举。这组操作计数既不能预测本库耗时，也不排除局部批处理的收益。
 
 ## 可回查的历史问题
 
-以下是旧方案曾关注的问题，不是本库的功能清单、实现顺序或验收结果。
+以下两份调查都用 `d4dc896c01a373cf9c3e9709d744a86202373f18` 作为修正前的源码基线。它们解释了[按需观察工作流](../decisions/261214-observe-host-workflows-on-demand.md)为何关注中间结果。
 
-| 旧场景 | 值得追问的问题 |
-| --- | --- |
-| 前置失败，下游分别依赖成功或只观察结束 | 首次采样会不会把已阻断的依赖项也算作可行项？ |
-| 同时申请两项额度，其中一项不足 | 会不会部分占用另一项？未申请这项额度的任务是否仍受旧版根上限约束？ |
-| 受限作用域与普通候选同时等待 | 是全局上限收紧，还是策略主动等待？普通候选能否补位？ |
-| 从同一旧视图选出不同任务 | 两条分支会不会互相影响或改写旧视图？图内开始能否证明外部已受理？ |
-| 停止待发依赖链后再结算在途项 | 旧队首会不会重复阻断下游或重复释放额度？ |
+- **首次候选**：`261016-correct-scheduler-seed-viability`（`docs/investigations/correct-scheduler-seed-viability.md`）。`source` 预准入失败，`doomed` 最终被阻断，但首次采样曾把它计为可行项。核对本库时，先区分要求成功的依赖和只等结束的观察。
+- **逐次结算**：`261016-correct-scheduler-cancel-forced-settlement`（`docs/investigations/correct-scheduler-cancel-forced-settlement.md`）。取消 `first` 和 `second` 后，`running` 的回执又触发对 `second` 的阻断。只看最终二值结果会遗漏重复效果。
 
-## 容易遗漏的历史依据
+## 旧版约束的适用范围
 
-- `260903-provide-immutable-admission-graph-state`，`docs/decisions/provide-immutable-admission-graph-state.md`：推演与实际准入使用相同判断，不等于旧版已支持图的在线编辑和序列化。
-- `260906-enforce-static-named-resource-capacities`，`docs/decisions/enforce-static-named-resource-capacities.md`：多项额度同时取得，避免持有部分额度再等待其他额度。动态降额另验。
-- `261016-correct-scheduler-seed-viability`，`docs/investigations/correct-scheduler-seed-viability.md`：终态相同也可能污染首次采样。
-- `261016-correct-scheduler-cancel-forced-settlement`，`docs/investigations/correct-scheduler-cancel-forced-settlement.md`：只看二值结果会漏掉取消后的重复阻断。
+- **推演**：`260903-provide-immutable-admission-graph-state`（`docs/decisions/provide-immutable-admission-graph-state.md`）通过保留旧视图比较假设分支。旧版推演句柄不能控制真实执行。本库用 [`fork()`](state.md#快照与分支) 隔离分支。
+- **额度**：`260906-enforce-static-named-resource-capacities`（`docs/decisions/enforce-static-named-resource-capacities.md`）要求一次取得全部额度，静态申请超过总量时拒绝定义。本库对已定义但当前不足的额度允许等待；未申请该额度的任务仍受[全局并行上限](state.md#准入与结算)约束。
+- **策略**：旧版检查作用域的并行约束属于旧宿主。判断本库能否补位时，先看策略实际收到的候选，再区分资源受限和[主动等待](../../workflows/README.md#等待还是补位)。
 
-旧仓结论只适用于当时的实现。若要迁入源码，先核对具体文件、原仓 `LICENSE` 的版权及许可声明、第三方依赖与许可。
+若要迁入源码，先核对具体文件、原仓 `LICENSE` 的版权及许可声明、第三方依赖与许可。
