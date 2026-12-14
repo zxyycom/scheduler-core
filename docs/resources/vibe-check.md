@@ -22,6 +22,13 @@
 
 后到任务打破了运行前已知全部任务的前提。若重建目录并重放选择，新来的高优先级项可能抢到原来的位置，推导出的在途集合就会偏离宿主实际派发。本库[保留已发出的执行，校验每组变更的最终图](../decisions/261214-rebuild-for-dynamic-graphs.md)。[改边走查](state-walkthrough.md#改边与批量控制)同时覆盖了允许同组前向引用和拒绝混合环。
 
+## 关系索引与共享条件
+
+以下调查分析旧版静态图，供[双向稀疏索引决策](../decisions/261214-share-sparse-relation-index.md)对照。查本库动态图的操作计数见[动态准入调查](../investigations/261214-survey-dynamic-admission.md)。
+
+- **反查**：`261015-audit-scheduler-incremental-state-model`（`docs/investigations/audit-scheduler-incremental-state-model.md`）分析反向关系如何把更新范围缩小到相关成员。
+- **共享**：`261017-evaluate-scheduler-shared-condition-state`（`docs/investigations/evaluate-scheduler-shared-condition-state.md`）区分共享条件的判断和各任务的独立结算成本。
+
 ## 为什么没有默认采用通用增量覆盖层
 
 `261017-evaluate-scheduler-delta-overlay-materialization`（`docs/investigations/evaluate-scheduler-delta-overlay-materialization.md`）基于 `313c3830aa3af33c76131614776134f6a9dc60a9`，比较先积累变化、达到阈值再写回的成本。
@@ -46,6 +53,6 @@
 
 - **推演**：`260903-provide-immutable-admission-graph-state`（`docs/decisions/provide-immutable-admission-graph-state.md`）通过保留旧视图比较假设分支。旧版推演句柄不能控制真实执行。本库用 [`fork()`](state.md#快照与分支) 隔离分支。
 - **额度**：`260906-enforce-static-named-resource-capacities`（`docs/decisions/enforce-static-named-resource-capacities.md`）要求一次取得全部额度，静态申请超过总量时拒绝定义。本库对已定义但当前不足的额度允许等待；未申请该额度的任务仍受[全局并行上限](state.md#准入与结算)约束。
-- **策略**：旧版检查作用域的并行约束属于旧宿主。判断本库能否补位时，先看策略实际收到的候选，再区分资源受限和[主动等待](../../workflows/README.md#等待还是补位)。
+- **策略**：`260903-adopt-invocation-scoped-custom-admission-strategy-authoring`（`docs/decisions/adopt-invocation-scoped-custom-admission-strategy-authoring.md`）让策略表达偏好，旧宿主负责排空计划。判断本库能否补位时，先看策略实际收到的候选，再区分资源受限和[主动等待](../../workflows/README.md#等待还是补位)。
 
 若要迁入源码，先核对具体文件、原仓 `LICENSE` 的版权及许可声明、第三方依赖与许可。

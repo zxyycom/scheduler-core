@@ -5,14 +5,33 @@
   "metadata": {},
   "sourceRevision": {
     "entries": {
-      "261214-keep-scheduling-in-passive-state": "sha256:61080f9adb7e5966b9e565c41e79a30b2309eb4659e1197cac5385a79aa10293",
-      "261214-observe-host-workflows-on-demand": "sha256:2fbcadea4175ce9b7b3da33acc6ebce538c60640142d60ae9bbed9f06a5c8562",
-      "261214-rebuild-for-dynamic-graphs": "sha256:4d79ee5aeb53f8c0bc7437390473eb0c37005b47d1f88dd241e1cdf06d7ca366",
-      "261214-share-sparse-relation-index": "sha256:0147b780041e5db3c7f4f2b17f3c0fd9cc06761277c003a3148a38844cf4418e"
+      "261214-derive-ordered-ready-index": "sha256:9bb1e3923f18e6968c720175f98028bc8af87a92311297014d4112ae4ae367d0",
+      "261214-keep-scheduling-in-passive-state": "sha256:33a4bc92de8d863c0ba425d18bec79e5d80d66a149ef5094a163a0c4e9b3cd9e",
+      "261214-observe-host-workflows-on-demand": "sha256:2651dc013c34cfcc5d34ec099776983ed7bdc5a5645a7ce232a8e65d35eaa758",
+      "261214-rebuild-for-dynamic-graphs": "sha256:e7e1452572722720b17f240b1334845c34a123ffd6358dbf1770f3bd983c005a",
+      "261214-return-state-deltas-to-host": "sha256:08605047b03ccff0aca6e66cb785ceb3c3cf833437ecbb43f00540255b97318b",
+      "261214-share-sparse-relation-index": "sha256:abf2fae6b1d148d2abbff68774306e7428414c4a9ff1580ba40fecab6aa55040"
     },
     "metadata": "sha256:f072a7f67ac9bc191153034906027cabefa5e80bd40e104327b177a6bf9e0d0f"
   },
   "entries": {
+    "261214-derive-ordered-ready-index": {
+      "name": "derive-ordered-ready-index",
+      "sourcePath": "261214-derive-ordered-ready-index.md",
+      "title": "按前置进度维护有序就绪索引，动态约束在选择时判断",
+      "status": "active",
+      "alignment": "aligned",
+      "createdAt": "2026-12-14T06:44:02Z",
+      "purpose": "让默认派发跳过还没等齐前置的任务，同时保持实时准入和稳定顺序。",
+      "background": "反向关系能查到受影响的任务，却不能直接找出下一项；每轮扫描待发集合会反复检查未就绪项。",
+      "decision": "从图内事实派生等待计数与就绪顺序，全局满载时直接空选，其他动态约束按需检查。",
+      "tags": [
+        "admission",
+        "indexing",
+        "scheduling"
+      ],
+      "relations": []
+    },
     "261214-keep-scheduling-in-passive-state": {
       "name": "keep-scheduling-in-passive-state",
       "sourcePath": "261214-keep-scheduling-in-passive-state.md",
@@ -61,6 +80,23 @@
         "compatibility",
         "dynamic-graph",
         "scheduling"
+      ],
+      "relations": []
+    },
+    "261214-return-state-deltas-to-host": {
+      "name": "return-state-deltas-to-host",
+      "sourcePath": "261214-return-state-deltas-to-host.md",
+      "title": "由宿主保留状态增量，单次预演只在原图提交",
+      "status": "active",
+      "alignment": "aligned",
+      "createdAt": "2026-12-14T06:44:02Z",
+      "purpose": "让宿主能从快照续接已发生的变化，也能先查看一次操作的影响再决定是否提交。",
+      "background": "反复保存全图或重跑选择策略会增加工作量；重跑还可能选中不同任务或产生新的执行身份。",
+      "decision": "内核只给出单次状态增量，由宿主保管历史；预演提交绑定原实例和原状态，序列化数据只用于恢复。",
+      "tags": [
+        "persistence",
+        "preview",
+        "state"
       ],
       "relations": []
     },

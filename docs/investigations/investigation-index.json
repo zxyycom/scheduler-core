@@ -1,0 +1,160 @@
+{
+  "definitionVersion": 11,
+  "entries": {
+    "261214-compare-admission-groups": {
+      "formedAt": "2026-12-14T07:39:17Z",
+      "name": "compare-admission-groups",
+      "question": "对比当前就绪堆、完整声明分组和互斥留到单项检查的分组，哪些任务检查能省下，哪些开销转移到占用与释放？",
+      "relations": [
+        {
+          "summary": "将稳定组键扩展到额度和互斥，比较选择与通知成本",
+          "target": "261214-count-stable-requires",
+          "type": "归并"
+        },
+        {
+          "summary": "用稳定分组复查双池反相关和单池门槛分散的退化",
+          "target": "261214-measure-quota-pruning",
+          "type": "归并"
+        }
+      ],
+      "resourceIds": [
+        "261214-compare-admission-groups/compare.mjs"
+      ],
+      "sourcePath": "261214-compare-admission-groups.md",
+      "tags": [
+        "admission",
+        "algorithm-complexity",
+        "scheduling"
+      ],
+      "title": "准入声明分组：独立锁、共享锁与额度更新的代价"
+    },
+    "261214-compare-scheduler-algorithm-costs": {
+      "formedAt": "2026-12-14T05:38:26Z",
+      "name": "compare-scheduler-algorithm-costs",
+      "question": "与 vibe-check 的静态调度相比，scheduler-core 的哪些操作在稀疏图上仍会累计到平方或更高成本，哪些来自新的能力或有意取舍？",
+      "relations": [],
+      "resourceIds": [
+        "261214-compare-scheduler-algorithm-costs/evidence.md"
+      ],
+      "sourcePath": "261214-compare-scheduler-algorithm-costs.md",
+      "tags": [
+        "algorithm-complexity",
+        "dynamic-graph",
+        "scheduling"
+      ],
+      "title": "动态图调度的复杂度回退与新增风险"
+    },
+    "261214-count-stable-requires": {
+      "formedAt": "2026-12-14T07:29:22Z",
+      "name": "count-stable-requires",
+      "question": "按 requires 稳定分组后，省下的候选检查会在哪些输入下转为大量开关通知和堆调整？",
+      "relations": [
+        {
+          "summary": "比较按开关声明稳定分组与阻塞原因换队的维护成本",
+          "target": "261214-evaluate-waiting-queue-heads",
+          "type": "补充"
+        }
+      ],
+      "resourceIds": [
+        "261214-count-stable-requires/count.mjs"
+      ],
+      "sourcePath": "261214-count-stable-requires.md",
+      "tags": [
+        "admission",
+        "algorithm-complexity",
+        "scheduling"
+      ],
+      "title": "稳定开关分组：候选检查与更新成本"
+    },
+    "261214-evaluate-waiting-queue-heads": {
+      "formedAt": "2026-12-14T07:03:27Z",
+      "name": "evaluate-waiting-queue-heads",
+      "question": "默认选择能否只比较各等待队列的队首，既避免反复跳过受阻任务，又保留全局优先顺序？",
+      "relations": [
+        {
+          "summary": "补测有序就绪索引下的动态受阻前缀和队首原型",
+          "target": "261214-compare-scheduler-algorithm-costs",
+          "type": "补充"
+        }
+      ],
+      "resourceIds": [
+        "261214-evaluate-waiting-queue-heads/queue-heads.mjs"
+      ],
+      "sourcePath": "261214-evaluate-waiting-queue-heads.md",
+      "tags": [
+        "admission",
+        "algorithm-complexity",
+        "scheduling"
+      ],
+      "title": "按阻塞原因只比较队首：收益、反例与接入条件"
+    },
+    "261214-measure-quota-pruning": {
+      "formedAt": "2026-12-14T07:29:23Z",
+      "name": "measure-quota-pruning",
+      "question": "额度申请量分散时，能否保留全局排名而跳过不合格区间，哪些多池输入仍要逐项查找？",
+      "relations": [
+        {
+          "summary": "针对额度分队扫描退化验证按区间最低需求剪枝",
+          "target": "261214-evaluate-waiting-queue-heads",
+          "type": "补充"
+        }
+      ],
+      "resourceIds": [
+        "261214-measure-quota-pruning/quota-pruning.mjs"
+      ],
+      "sourcePath": "261214-measure-quota-pruning.md",
+      "tags": [
+        "admission",
+        "algorithm-complexity",
+        "scheduling"
+      ],
+      "title": "按最低额度需求跳过候选区间的收益和反例"
+    },
+    "261214-survey-dynamic-admission": {
+      "formedAt": "2026-12-14T07:59:09Z",
+      "name": "survey-dynamic-admission",
+      "question": "动态增删、额度变化和多条件交替时，哪些索引能同时控制查找、通知和维护成本，哪些退化仍然存在？",
+      "relations": [
+        {
+          "summary": "以在线增删、门槛变化和复合阻塞检验分组与按需通知的代价",
+          "target": "261214-compare-admission-groups",
+          "type": "归并"
+        },
+        {
+          "summary": "复查单原因挂队在交替阻塞和分散额度下的迁移与扫队成本",
+          "target": "261214-evaluate-waiting-queue-heads",
+          "type": "归并"
+        }
+      ],
+      "resourceIds": [
+        "261214-compare-admission-groups/compare.mjs",
+        "261214-survey-dynamic-admission/grouping.mjs",
+        "261214-survey-dynamic-admission/measurements.md",
+        "261214-survey-dynamic-admission/thresholds.mjs",
+        "261214-survey-dynamic-admission/wake.mjs"
+      ],
+      "sourcePath": "261214-survey-dynamic-admission.md",
+      "tags": [
+        "admission",
+        "algorithm-complexity",
+        "dynamic-graph",
+        "scheduling"
+      ],
+      "title": "动态准入索引：门槛通知、选择性分组与按需复查"
+    }
+  },
+  "metadata": {},
+  "namespace": "investigations",
+  "schemaVersion": 4,
+  "sourceRevision": {
+    "entries": {
+      "261214-compare-admission-groups": "sha256:8e4599478d35fbe84a102f7c547988f54443eecef1ca3760f1311728faf98c57",
+      "261214-compare-scheduler-algorithm-costs": "sha256:dda2ff4a176a573684ad71f975353a7b554682546455fc0811dcc5f943dad025",
+      "261214-count-stable-requires": "sha256:724cce8c06bf1fb57f5f102a76c34df6f39a392174a50bf7ee8134304f2d3dfb",
+      "261214-evaluate-waiting-queue-heads": "sha256:43adfecc6eb2e3d1449ea697ca4fde45c6397ae4ce3361c5aee2e7a9c8082fd2",
+      "261214-measure-quota-pruning": "sha256:948bfa4d214d396b04507be982b7359f1888637af8b1b0d3bf6b1c2b32b71448",
+      "261214-survey-dynamic-admission": "sha256:6e0c821f6f855d5e5093b1b11ebc486a5f91e9304326351c99720013d3b5d415"
+    },
+    "metadata": "sha256:ad239f69455040edff99a6eaf4b9225367dda57fc00a297a785bfbc73a34be7b"
+  }
+}
