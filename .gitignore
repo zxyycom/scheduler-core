@@ -1,0 +1,15 @@
+node_modules/
+/dist/
+/coverage/
+/artifacts/
+/.tmp/
+/.local/
+*.tsbuildinfo
+*.log
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+Thumbs.db
+.DS_Store

@@ -1,0 +1,7 @@
+{
+  "name": "scheduler-core",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "面向静态检查和常驻任务服务的可嵌入 TypeScript 调度内核"
+}
