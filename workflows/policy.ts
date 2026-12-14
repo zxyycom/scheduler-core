@@ -18,10 +18,11 @@ for (const fill of [false, true]) {
     return choice;
   }
 
-  const first = state.select();
+  const { result: first } = state.select();
   if (!first) throw new Error('首次未取得票据，无法比较在途时的两种策略');
   console.log('首次发出', first.id);
-  console.log('在途时选择', state.select(choose)?.id ?? null);
-  console.log('回收', first.id, '结算', state.settle(first));
-  console.log('回收后选择', state.select(choose)?.id ?? null);
+  const { result, delta } = state.select(choose);
+  console.log('在途时选择', result?.id ?? null, '有增量', delta !== null);
+  console.log('回收', first.id, '结算', state.settle(first).result);
+  console.log('回收后选择', state.select(choose).result?.id ?? null);
 }

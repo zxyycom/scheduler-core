@@ -28,11 +28,17 @@ export type Status = "pending" | "paused" | "running" | "succeeded" | "failed" |
 export type Query = { status?: Status } & Partial<Record<Relation, string>>;
 export type Entry = { task: Definition; order: number; status: Status; run: string | null };
 
-export type Snapshot = Required<StateOptions> & {
-  version: 1;
+export type SnapshotData = Required<StateOptions> & {
   lastRun: number;
   retired: string[];
   tasks: Entry[];
+};
+
+export type Snapshot = SnapshotData & {
+  version: 1;
+  revision: number;
+  identity: string;
+  checksum: string;
 };
 
 export type Reason =
@@ -102,7 +108,7 @@ export function integer(value: unknown, field: string, minimum = 0): number {
   return value === 0 ? 0 : value;
 }
 
-function flag(value: unknown, key: string): boolean {
+export function flag(value: unknown, key: string): boolean {
   if (typeof value !== "boolean") throw new TypeError(`Invalid boolean for ${key}`);
   return value;
 }
@@ -155,6 +161,31 @@ export function readTask(input: unknown, path: string, mode: "add" | "update" | 
 export function definition(task: Task, base?: Definition): Definition {
   const { id, ...fields } = task;
   return Object.freeze({ id, ...(base ?? defaults), ...fields });
+}
+
+export function changedFields(task: Task, base: Definition): Readonly<Task> | null {
+  const patch: Task = { id: task.id };
+  if (task.priority !== undefined && task.priority !== base.priority) patch.priority = task.priority;
+  for (const key of lists) {
+    const list = task[key];
+    if (list && (list.length !== base[key].length || list.some((v, i) => v !== base[key][i]))) {
+      patch[key] = list;
+    }
+  }
+  if (task.uses && (Object.keys(task.uses).length !== Object.keys(base.uses).length ||
+      Object.entries(task.uses).some(([key, n]) => base.uses[key] !== n))) {
+    patch.uses = task.uses;
+  }
+  return Object.keys(patch).length === 1 ? null : Object.freeze(patch);
+}
+
+export function readEdit(input: unknown, path = "edit") {
+  const { add = [], update = [], remove = [] } = record(input, path, ["add", "update", "remove"]);
+  return {
+    add: items(add, `${path}.add`).map((item, i) => definition(readTask(item, `${path}.add[${i}]`, "add"))),
+    update: items(update, `${path}.update`).map((item, i) => readTask(item, `${path}.update[${i}]`, "update")),
+    remove: names(remove, `${path}.remove`),
+  };
 }
 
 export function waiting(status: Status) {
@@ -226,6 +257,13 @@ export function validateEdges(
 // Ordering is local to a branch. Only the complete token identifies an execution.
 const runPattern = /^[1-9][0-9]{0,15}:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
+export function readRun(value: unknown, path: string): string {
+  if (typeof value !== "string" || !runPattern.test(value)) {
+    throw new Error(`${path}: invalid execution identity`);
+  }
+  return value;
+}
+
 function validateHistory(tasks: Map<string, Entry>, postorder: Set<string>, earliestRun: Map<string, number>) {
   // A stopped task has no run. A blocked task inherits the earliest possible
   // failure from its prerequisites, including transitive failures.
@@ -270,9 +308,12 @@ function validateHistory(tasks: Map<string, Entry>, postorder: Set<string>, earl
 
 export function readSnapshot(value: unknown): Snapshot {
   const raw = record(value, "snapshot", [
-    "version", "lastRun", "maxParallel", "limits", "conditions", "retired", "tasks",
+    "version", "revision", "identity", "checksum", "lastRun", "maxParallel", "limits", "conditions", "retired", "tasks",
   ], true);
-  if (raw.version !== 1) throw new RangeError("snapshot.version: expected version 1");
+  if (raw.version !== 1) throw new RangeError("snapshot.version: expected 1");
+  const revision = integer(raw.revision, "snapshot.revision");
+  const identity = name(raw.identity, "snapshot.identity");
+  const checksum = name(raw.checksum, "snapshot.checksum");
   const { limits, conditions, maxParallel } = raw;
   const config = options({ limits, conditions, maxParallel }, "snapshot");
   const lastRun = integer(raw.lastRun, "snapshot.lastRun");
@@ -292,9 +333,9 @@ export function readSnapshot(value: unknown): Snapshot {
     const status = statusOf(row.status, `${path}.status`);
     const order = integer(row.order, `${path}.order`, lastOrder + 1);
     lastOrder = order;
-    const run = row.run;
+    const run = row.run === null ? null : readRun(row.run, `${path}.run`);
     const started = status === "running" || status === "succeeded" || status === "failed";
-    if (started !== (run !== null) || (run !== null && (typeof run !== "string" || !runPattern.test(run)))) {
+    if (started !== (run !== null)) {
       throw new Error(`${path}.run: invalid execution identity for ${status} task ${task.id}`);
     }
     if (run !== null) {
@@ -316,5 +357,7 @@ export function readSnapshot(value: unknown): Snapshot {
   if (lastRun > runs.size + retired.length) throw new Error("snapshot.lastRun exceeds possible execution count");
   const postorder = validateEdges(definitions, new Map(), new Set());
   validateHistory(tasks, postorder, sequences);
-  return { version: 1, lastRun, retired, tasks: [...tasks.values()], ...config };
+  return {
+    version: raw.version, revision, identity, checksum, lastRun, retired, tasks: [...tasks.values()], ...config,
+  };
 }

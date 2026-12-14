@@ -7,7 +7,7 @@ for (const replay of [false, true]) {
   const inFlight = new Set<Ticket>();
 
   function send(step: string) {
-    const ticket = state.select();
+    const { result: ticket } = state.select();
     if (ticket) inFlight.add(ticket);
     console.log(step, '发出', ticket?.id ?? null, '宿主在途', [...inFlight].map(t => t.id));
     return ticket;
@@ -15,7 +15,7 @@ for (const replay of [false, true]) {
 
   function finish(ticket: Ticket) {
     inFlight.delete(ticket);
-    console.log('回收', ticket.id, '结算', state.settle(ticket));
+    console.log('回收', ticket.id, '结算', state.settle(ticket).result);
   }
 
   state.add({ id: 'A1', requires: ['A'], uses });
@@ -31,7 +31,10 @@ for (const replay of [false, true]) {
   if (!second) throw new Error('回收后未取得第二张票据，无法比较旧回执的影响');
 
   state.setCondition('A', true);
-  if (replay) console.log('重送', first.id, '结算', state.settle(first));
+  if (replay) {
+    const { result, delta } = state.settle(first);
+    console.log('重送', first.id, '结算', result, '增量', delta);
+  }
   send('开启 A 后');
   finish(second);
   send('第二次回收后');
