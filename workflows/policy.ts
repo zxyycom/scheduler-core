@@ -7,13 +7,15 @@ for (const fill of [false, true]) {
   const state = new State({ limits: { submit: 1 } });
   const uses = { submit: 1 };
   state.add({ id: 'S1', uses });
-  state.add({ id: 'S2', uses });
+  // 等待组回收 S1 后，首选 S2 排在 local 之后。
   state.add({ id: 'local' });
+  state.add({ id: 'S2', uses });
 
   function choose(ids: readonly string[]) {
-    console.log('策略收到', ids);
-    if (ids.includes(preferred)) return preferred;
-    return fill ? (ids[0] ?? null) : null;
+    const fallback = fill ? (ids[0] ?? null) : null;
+    const choice = ids.includes(preferred) ? preferred : fallback;
+    console.log('策略收到', ids, '返回', choice);
+    return choice;
   }
 
   const first = state.select();

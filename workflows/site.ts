@@ -25,14 +25,14 @@ for (const replay of [false, true]) {
 
   state.setCondition('A', false);
   state.add({ id: 'B1', requires: ['B'], uses });
-  send('关闭 A 并追加 B1 后');
+  send('追加 B1 后');
   finish(first);
   const second = send('首次回收后');
   if (!second) throw new Error('回收后未取得第二张票据，无法比较旧回执的影响');
 
   state.setCondition('A', true);
   if (replay) console.log('重送', first.id, '结算', state.settle(first));
-  send('恢复 A 后');
+  send('开启 A 后');
   finish(second);
   send('第二次回收后');
 }
