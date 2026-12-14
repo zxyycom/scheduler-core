@@ -1,0 +1,85 @@
+{
+  "schemaVersion": 4,
+  "namespace": "decisions",
+  "definitionVersion": 11,
+  "metadata": {},
+  "sourceRevision": {
+    "entries": {
+      "261214-keep-scheduling-in-passive-state": "sha256:86f06849b2fb06da58e33adf4e0623e61698bb7898f11f049fda26ba1f18b05c",
+      "261214-observe-host-workflows-on-demand": "sha256:2fbcadea4175ce9b7b3da33acc6ebce538c60640142d60ae9bbed9f06a5c8562",
+      "261214-rebuild-for-dynamic-graphs": "sha256:9290fe1dda32c5498a471e685605a82817b151e0a3c62dd21869ede0f9921b97",
+      "261214-share-sparse-relation-index": "sha256:816e086d38e1a68be70e13eb104d477b007e638856345f990e424efbe1ab7ca4"
+    },
+    "metadata": "sha256:f072a7f67ac9bc191153034906027cabefa5e80bd40e104327b177a6bf9e0d0f"
+  },
+  "entries": {
+    "261214-keep-scheduling-in-passive-state": {
+      "name": "keep-scheduling-in-passive-state",
+      "sourcePath": "261214-keep-scheduling-in-passive-state.md",
+      "title": "由被动的 State 统一准入与结算，宿主负责执行和持久化",
+      "status": "active",
+      "alignment": "aligned",
+      "createdAt": "2026-12-14T03:47:24Z",
+      "purpose": "让一次性检查和常驻服务共享同一套调度事实，同时各自控制何时执行、保存和继续。",
+      "background": "共享开关会反复变化，额度被在途任务持有，策略偏好和迟到回执都不能改变硬约束。",
+      "decision": "宿主串行操作 State；内核检查条件，原子占用和释放额度；策略只可选择合法项或等待。",
+      "tags": [
+        "admission",
+        "scheduling",
+        "state"
+      ],
+      "relations": []
+    },
+    "261214-observe-host-workflows-on-demand": {
+      "name": "observe-host-workflows-on-demand",
+      "sourcePath": "261214-observe-host-workflows-on-demand.md",
+      "title": "按需运行轻量宿主工作流，观察调度行为",
+      "status": "active",
+      "alignment": "aligned",
+      "createdAt": "2026-12-14T03:47:24Z",
+      "purpose": "让维护者能从发出、回收和下一次选择看出具体改动是否破坏调度约束。",
+      "background": "只比较终态或回执返回值会漏掉中间的重复释放；不同策略也可能产生不同的合法顺序。",
+      "decision": "把实现、用法和关键观察点一起交接；按问题选用内存工作流，不把这些脚本设为例行门禁。",
+      "tags": [
+        "scheduling",
+        "verification",
+        "workflows"
+      ],
+      "relations": []
+    },
+    "261214-rebuild-for-dynamic-graphs": {
+      "name": "rebuild-for-dynamic-graphs",
+      "sourcePath": "261214-rebuild-for-dynamic-graphs.md",
+      "title": "从动态图重写，按能力取舍旧版行为",
+      "status": "active",
+      "alignment": "aligned",
+      "createdAt": "2026-12-14T03:47:24Z",
+      "purpose": "让运行中追加任务的宿主复用调度能力，同时允许新库和 vibe-check 独立优化。",
+      "background": "旧版在执行前冻结计划；后到任务和变化的条件无法用固定目录和逐步选择对照充分表达。",
+      "decision": "直接围绕在线变更设计，以业务需要的调度保证为准，不要求复刻旧接口、选择轨迹或内部实现。",
+      "tags": [
+        "compatibility",
+        "dynamic-graph",
+        "scheduling"
+      ],
+      "relations": []
+    },
+    "261214-share-sparse-relation-index": {
+      "name": "share-sparse-relation-index",
+      "sourcePath": "261214-share-sparse-relation-index.md",
+      "title": "任务查询与调度共用一套双向稀疏索引",
+      "status": "active",
+      "alignment": "unaligned",
+      "createdAt": "2026-12-14T03:47:25Z",
+      "purpose": "让关系反查、批量操作、统计和调度使用一致的成员信息。",
+      "background": "逐项扫描不利于反查，维护多份成员表又容易在动态改动后产生分歧。",
+      "decision": "按关系维护正向声明和反向成员，按需检查当前准入；排序只加速访问，不另定成员资格。",
+      "tags": [
+        "dynamic-graph",
+        "indexing",
+        "scheduling"
+      ],
+      "relations": []
+    }
+  }
+}

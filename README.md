@@ -1,11 +1,37 @@
 # scheduler-core
 
-为一次性检查和常驻任务服务提供共同的任务图、准入与结算规则。宿主串行调用内核，可以并行执行已选中的任务。内核不启动任务、不运行后台循环，也不决定何时保存或重试。
+`State` 是嵌入宿主的 TypeScript 调度内核。它记录待发任务、判断谁能执行、管理在途占用。宿主串行调用它，自行并行执行任务、接收结果和决定何时再选。
 
-当前是私有开发仓库，`0.0.0` 为占位版本。尚无可导入的运行时代码或发布包。
+## 从一次选择开始
 
-## 从这里开始
+在本仓根目录直接引用 [State](src/state.ts)。下面用一次成功回执演示选择与结算：
 
-第一步是按[静态兼容基线](docs/compatibility.md)验证固定图上的行为。对照通过后再支持运行中追加、改边、清理与快照恢复。两个宿主分别接入，不作为库的运行时依赖。
+```ts
+import { State } from './src/state.ts';
 
-本仓维护通用调度取舍及其验证依据。原项目保留业务约束和历史记录。采用或推翻一项旧方案时，在本仓说明原理由、变化的前提、固定版本和本库实测结果，不沿用原项目的验证状态。
+const state = new State({ limits: { submit: 1 } });
+state.add({ id: 'A', requires: ['online'], uses: { submit: 1 } });
+state.setCondition('online', true);
+const ticket = state.select();
+if (ticket) state.settle(ticket);
+```
+
+| 调用 | 宿主需要知道的行为 |
+| --- | --- |
+| `add(task)` | 运行中可逐项追加，ID 在实例内唯一。`dependsOn` 等前置成功，`observes` 只等结束。两者都引用已登记项。 |
+| `setCondition(name, enabled)` | `requires` 中的开关默认关闭，全部打开才可入选。关闭开关只影响后续选择。 |
+| `select(policy?)` | 默认选最早可用的一项，一次取得 `uses` 声明的全部额度。同步策略从只读候选 ID 中选一项，或返回 `null` 等待。 |
+| `settle(ticket, ok)` | 用本实例返回的原票据结算，成功默认 `true`，失败传 `false`。重复、复制或来自其他实例的票据返回 `false`，占用不变。 |
+
+`select()` 返回 `null` 只说明本次没有选中任务。结果或条件变化后，由宿主再次调用。每个实例独立维护内存状态，选择时按需扫描待发项。改写已有依赖、快照恢复与分支推演尚未提供。
+
+## 按需手动调试
+
+用 Node 24 在本仓根目录任选一条命令。脚本在内存中模拟宿主，无需安装依赖。观察点和改参方法见[工作流说明](workflows/README.md)。
+
+- `node workflows/site.ts`：关闭共享开关、追加任务和重送回执。
+- `node workflows/policy.ts`：在相同约束下对比主动等待和允许补位。
+
+## 设计依据
+
+维护时按问题查阅[动态图重写](docs/decisions/261214-rebuild-for-dynamic-graphs.md)、[内核与宿主的分工](docs/decisions/261214-keep-scheduling-in-passive-state.md)、[按需观察工作流](docs/decisions/261214-observe-host-workflows-on-demand.md)和[索引设计方向](docs/decisions/261214-share-sparse-relation-index.md)。旧版案例见 [vibe-check 来源与反例](docs/resources/vibe-check.md)。
