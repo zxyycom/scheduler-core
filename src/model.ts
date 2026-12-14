@@ -20,7 +20,8 @@ export type Edit = {
   remove?: readonly string[];
 };
 
-export const relations = Object.freeze(["dependsOn", "observes", "requires", "mutex", "uses"] as const);
+const lists = ["dependsOn", "observes", "requires", "mutex"] as const;
+export const relations = Object.freeze([...lists, "uses"] as const);
 export type Relation = typeof relations[number];
 export type Definition = Readonly<Required<Task>>;
 export type Status = "pending" | "paused" | "running" | "succeeded" | "failed" | "blocked" | "stopped";
@@ -42,44 +43,56 @@ export type Reason =
   | { kind: "global"; used: number; limit: number }
   | { kind: "quota"; name: string; used: number; limit: number; amount: number };
 
-export function record(value: unknown, fields?: readonly string[], exact = false): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value) ||
-      (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)) {
-    throw new TypeError("Expected a plain object");
+export function record(
+  value: unknown, path: string, fields?: readonly string[], exact = false,
+): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new TypeError(`${path}: expected a plain object`);
+  }
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) {
+    throw new TypeError(`${path}: expected a plain object`);
   }
   const result: Record<string, unknown> = Object.create(null);
   for (const key of Reflect.ownKeys(value)) {
     const property = Object.getOwnPropertyDescriptor(value, key);
     if (typeof key !== "string" || !property?.enumerable || !("value" in property) ||
         (fields && !fields.includes(key))) {
-      throw new TypeError(`Unexpected field ${String(key)}`);
+      throw new TypeError(`${path}: unexpected field or non-data property ${String(key)}`);
     }
     result[key] = property.value;
   }
   if (exact && fields) {
     for (const key of fields) {
-      if (result[key] === undefined) throw new TypeError(`Missing field ${key}`);
+      if (result[key] === undefined) throw new TypeError(`${path}.${key}: required field missing`);
     }
   }
   return result;
 }
 
-export function items(value: unknown): unknown[] {
-  if (!Array.isArray(value) || Reflect.ownKeys(value).length !== value.length + 1) {
-    throw new TypeError("Expected a dense array");
+export function items(value: unknown, path: string): unknown[] {
+  if (!Array.isArray(value)) throw new TypeError(`${path}: expected an array`);
+  // Read the same data-property view as the elements, not a proxy's length getter.
+  const length = integer(Object.getOwnPropertyDescriptor(value, "length")?.value, `${path}.length`);
+  if (Reflect.ownKeys(value).length !== length + 1) {
+    throw new TypeError(`${path}: expected a dense array without extra properties`);
   }
   const copy: unknown[] = [];
-  for (let i = 0; i < value.length; i++) {
+  for (let i = 0; i < length; i++) {
     const item = Object.getOwnPropertyDescriptor(value, i);
-    if (!item?.enumerable || !("value" in item)) throw new TypeError(`Invalid array item ${i}`);
+    if (!item?.enumerable || !("value" in item)) throw new TypeError(`${path}[${i}]: expected a data property`);
     copy.push(item.value);
   }
   return copy;
 }
 
-export function name(value: unknown): string {
-  if (typeof value !== "string" || !value.trim()) throw new TypeError("Expected a non-empty name");
+export function name(value: unknown, path: string): string {
+  if (typeof value !== "string" || !value.trim()) throw new TypeError(`${path}: expected a non-empty name`);
   return value;
+}
+
+export function names(value: unknown, path: string): string[] {
+  return items(value, path).map((item, index) => name(item, `${path}[${index}]`));
 }
 
 export function integer(value: unknown, field: string, minimum = 0): number {
@@ -94,37 +107,54 @@ function flag(value: unknown, key: string): boolean {
   return value;
 }
 
-function amounts(value: unknown, minimum: number): Record<string, number> {
-  return Object.fromEntries(Object.entries(record(value)).map(([key, n]) => [
-    name(key), integer(n, `quota ${key}`, minimum),
+function amounts(value: unknown, path: string, minimum: number): Record<string, number> {
+  return Object.fromEntries(Object.entries(record(value, path)).map(([key, n]) => [
+    name(key, `${path} key`), integer(n, `${path}.${key}`, minimum),
   ]));
 }
 
-export function options(value: unknown): Required<StateOptions> {
-  const { limits = {}, conditions = {}, maxParallel = null } = record(value, ["limits", "conditions", "maxParallel"]);
+export function options(value: unknown, path = "options"): Required<StateOptions> {
+  const { limits = {}, conditions = {}, maxParallel = null } = record(value, path, ["limits", "conditions", "maxParallel"]);
   return {
-    limits: amounts(limits, 0),
-    conditions: Object.fromEntries(Object.entries(record(conditions)).map(([k, v]) => [name(k), flag(v, k)])),
-    maxParallel: maxParallel === null ? null : integer(maxParallel, "maxParallel"),
+    limits: amounts(limits, `${path}.limits`, 0),
+    conditions: Object.fromEntries(Object.entries(record(conditions, `${path}.conditions`)).map(([k, v]) => [
+      name(k, `${path}.conditions key`), flag(v, `${path}.conditions.${k}`),
+    ])),
+    maxParallel: maxParallel === null ? null : integer(maxParallel, `${path}.maxParallel`),
   };
 }
 
 const taskFields = ["id", "priority", ...relations];
+const emptyList: readonly string[] = Object.freeze([]);
+const defaults = {
+  priority: 0, dependsOn: emptyList, observes: emptyList, requires: emptyList, mutex: emptyList,
+  uses: Object.freeze({}),
+};
 
-export function definition(input: unknown, base?: Definition, exact = false): Definition {
-  const raw = record(input, taskFields, exact);
-  const {
-    id, priority = 0, dependsOn = [], observes = [], requires = [], mutex = [], uses = {},
-  } = { ...base, ...raw };
-  return Object.freeze({
-    id: name(id),
-    priority: integer(priority, "priority", Number.MIN_SAFE_INTEGER),
-    dependsOn: Object.freeze(items(dependsOn).map(name)),
-    observes: Object.freeze(items(observes).map(name)),
-    requires: Object.freeze(items(requires).map(name)),
-    mutex: Object.freeze(items(mutex).map(name)),
-    uses: Object.freeze(amounts(uses, 1)),
-  });
+// Only supplied fields cross the input boundary. Omitted patch fields reuse frozen values.
+export function readTask(input: unknown, path: string, mode: "add" | "update" | "snapshot"): Task {
+  const raw = record(input, path, taskFields, mode === "snapshot");
+  if (mode === "update") {
+    for (const key of Object.keys(raw)) {
+      if (raw[key] === undefined) {
+        throw new TypeError(`${path}.${key}: undefined is not a patch value; omit the field to keep it`);
+      }
+    }
+  }
+  const task: Task = { id: name(raw.id, `${path}.id`) };
+  if (raw.priority !== undefined) {
+    task.priority = integer(raw.priority, `${path}.priority`, Number.MIN_SAFE_INTEGER);
+  }
+  for (const key of lists) {
+    if (raw[key] !== undefined) task[key] = Object.freeze(names(raw[key], `${path}.${key}`));
+  }
+  if (raw.uses !== undefined) task.uses = Object.freeze(amounts(raw.uses, `${path}.uses`, 1));
+  return task;
+}
+
+export function definition(task: Task, base?: Definition): Definition {
+  const { id, ...fields } = task;
+  return Object.freeze({ id, ...(base ?? defaults), ...fields });
 }
 
 export function waiting(status: Status) {
@@ -135,11 +165,11 @@ export function unsuccessful(status: Status) {
   return status === "failed" || status === "stopped" || status === "blocked";
 }
 
-export function statusOf(value: unknown): Status {
+export function statusOf(value: unknown, path: string): Status {
   switch (value) {
     case "pending": case "paused": case "running": case "succeeded":
     case "failed": case "blocked": case "stopped": return value;
-    default: throw new TypeError("Invalid task status");
+    default: throw new TypeError(`${path}: invalid task status`);
   }
 }
 
@@ -154,6 +184,8 @@ export function validateEdges(
   let editedEdges = false;
   for (const [id, task] of changes) {
     const previous = current.get(id)?.task;
+    // An unchanged edge can still become dangling if its target is removed in this edit.
+    if (!removed.size && previous?.dependsOn === task.dependsOn && previous.observes === task.observes) continue;
     // Restore also needs isolated vertices in postorder to check their status.
     if (!previous) roots.add(id);
     const before = new Set(previous && [...previous.dependsOn, ...previous.observes]);
@@ -194,14 +226,9 @@ export function validateEdges(
 // Ordering is local to a branch. Only the complete token identifies an execution.
 const runPattern = /^[1-9][0-9]{0,15}:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-function ordinal(run: string): number {
-  return Number.parseInt(run, 10);
-}
-
-export function validateHistory(tasks: Map<string, Entry>, postorder: Set<string>) {
+function validateHistory(tasks: Map<string, Entry>, postorder: Set<string>, earliestRun: Map<string, number>) {
   // A stopped task has no run. A blocked task inherits the earliest possible
   // failure from its prerequisites, including transitive failures.
-  const earliestRun = new Map<string, number>();
   const lastLockUse = new Map<string, number>();
   for (const id of postorder) {
     const { task, status, run } = tasks.get(id)!;
@@ -218,8 +245,7 @@ export function validateHistory(tasks: Map<string, Entry>, postorder: Set<string
     }
     if (status === "blocked") earliestRun.set(id, earliest);
     if (run === null) continue;
-    const sequence = ordinal(run);
-    earliestRun.set(id, sequence);
+    const sequence = earliestRun.get(id)!;
     for (const key of [...task.dependsOn, ...task.observes]) {
       const other = tasks.get(key)!;
       if (waiting(other.status) || other.status === "running" || (earliestRun.get(key) ?? 0) >= sequence) {
@@ -243,37 +269,52 @@ export function validateHistory(tasks: Map<string, Entry>, postorder: Set<string
 }
 
 export function readSnapshot(value: unknown): Snapshot {
-  const raw = record(value, ["version", "lastRun", "maxParallel", "limits", "conditions", "retired", "tasks"], true);
-  if (raw.version !== 1) throw new RangeError("Unsupported snapshot version");
+  const raw = record(value, "snapshot", [
+    "version", "lastRun", "maxParallel", "limits", "conditions", "retired", "tasks",
+  ], true);
+  if (raw.version !== 1) throw new RangeError("snapshot.version: expected version 1");
   const { limits, conditions, maxParallel } = raw;
-  const lastRun = integer(raw.lastRun, "lastRun");
-  const retired = items(raw.retired).map(name);
-  const ids = new Set(retired);
-  if (ids.size !== retired.length) throw new Error("Duplicate retired ID");
+  const config = options({ limits, conditions, maxParallel }, "snapshot");
+  const lastRun = integer(raw.lastRun, "snapshot.lastRun");
+  const retired = names(raw.retired, "snapshot.retired");
+  const retiredIds = new Set(retired);
+  if (retiredIds.size !== retired.length) throw new Error("snapshot.retired: duplicate ID");
+  const tasks = new Map<string, Entry>();
+  const definitions = new Map<string, Definition>();
+  const sequences = new Map<string, number>();
   const runs = new Set<number>();
   let lastOrder = 0;
-  const tasks = items(raw.tasks).map(item => {
-    const row = record(item, ["task", "status", "run", "order"], true);
-    const task = definition(row.task, undefined, true);
-    if (ids.has(task.id)) throw new Error(`Duplicate or retired task ${task.id}`);
-    ids.add(task.id);
-    const status = statusOf(row.status);
-    const order = integer(row.order, "order", lastOrder + 1);
+  for (const [i, item] of items(raw.tasks, "snapshot.tasks").entries()) {
+    const path = `snapshot.tasks[${i}]`;
+    const row = record(item, path, ["task", "status", "run", "order"], true);
+    const task = definition(readTask(row.task, `${path}.task`, "snapshot"));
+    if (retiredIds.has(task.id) || tasks.has(task.id)) throw new Error(`${path}: duplicate or retired task ${task.id}`);
+    const status = statusOf(row.status, `${path}.status`);
+    const order = integer(row.order, `${path}.order`, lastOrder + 1);
     lastOrder = order;
     const run = row.run;
     const started = status === "running" || status === "succeeded" || status === "failed";
     if (started !== (run !== null) || (run !== null && (typeof run !== "string" || !runPattern.test(run)))) {
-      throw new Error(`Invalid execution identity for ${task.id}`);
+      throw new Error(`${path}.run: invalid execution identity for ${status} task ${task.id}`);
     }
     if (run !== null) {
-      const sequence = integer(ordinal(run), "run ordinal", 1);
-      if (sequence > lastRun || runs.has(sequence)) throw new Error(`Invalid run ordinal for ${task.id}`);
+      const sequence = integer(Number.parseInt(run, 10), `${path}.run ordinal`, 1);
+      if (sequence > lastRun || runs.has(sequence)) throw new Error(`${path}.run: duplicate or out-of-range ordinal`);
       runs.add(sequence);
+      sequences.set(task.id, sequence);
+      // Closing a condition is legal, but it cannot disappear after a task used it.
+      for (const key of task.requires) {
+        if (!Object.hasOwn(config.conditions, key)) {
+          throw new Error(`${path}.task.requires: executed task ${task.id} references missing condition ${key}`);
+        }
+      }
     }
-    return { task, order, status, run };
-  });
-  if (lastOrder > ids.size || lastRun < runs.size || lastRun > runs.size + retired.length) {
-    throw new Error("Inconsistent snapshot counters");
+    definitions.set(task.id, task);
+    tasks.set(task.id, { task, order, status, run });
   }
-  return { version: 1, lastRun, retired, tasks, ...options({ limits, conditions, maxParallel }) };
+  if (lastOrder > tasks.size + retired.length) throw new Error("snapshot.tasks: order exceeds issued task count");
+  if (lastRun > runs.size + retired.length) throw new Error("snapshot.lastRun exceeds possible execution count");
+  const postorder = validateEdges(definitions, new Map(), new Set());
+  validateHistory(tasks, postorder, sequences);
+  return { version: 1, lastRun, retired, tasks: [...tasks.values()], ...config };
 }

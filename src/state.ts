@@ -1,6 +1,6 @@
 import {
-  definition, integer, items, name, options, readSnapshot, record, relations,
-  statusOf, unsuccessful, validateEdges, validateHistory, waiting,
+  definition, integer, items, name, names, options, readSnapshot, readTask, record, relations,
+  statusOf, unsuccessful, validateEdges, waiting,
   type Definition, type Edit, type Entry, type Query, type Reason, type Relation,
   type Snapshot, type StateOptions, type Status, type Task,
 } from "./model.ts";
@@ -25,9 +25,13 @@ function rank(a: Entry, b: Entry) {
   return b.task.priority - a.task.priority || a.order - b.order;
 }
 
+function distinct(keys: readonly string[]) {
+  return keys.length < 2 ? keys : new Set(keys);
+}
+
 export class State {
-  #conditions: Map<string, boolean>;
-  #maxParallel: number | null;
+  #conditions = new Map<string, boolean>();
+  #maxParallel: number | null = null;
   #pools = new Map<string, Pool>();
   #locks = new Map<string, string>();
   #tasks = new Map<string, Entry>();
@@ -38,12 +42,15 @@ export class State {
   #run = 0;
   #writing = false;
 
-  constructor(input: StateOptions = {}) {
-    const { limits, conditions, maxParallel } = options(input);
-    this.#maxParallel = maxParallel;
-    this.#conditions = new Map(Object.entries(conditions));
-    for (const [key, limit] of Object.entries(limits)) this.#pools.set(key, { limit, used: 0 });
+  constructor(input?: StateOptions) {
+    if (input !== undefined) this.#configure(options(input));
     for (const kind of relations) this.#reverse.set(kind, new Map());
+  }
+
+  #configure({ limits, conditions, maxParallel }: Required<StateOptions>) {
+    this.#maxParallel = maxParallel;
+    for (const [key, enabled] of Object.entries(conditions)) this.#conditions.set(key, enabled);
+    for (const [key, limit] of Object.entries(limits)) this.#pools.set(key, { limit, used: 0 });
   }
 
   // Input inspection can invoke proxy traps before any policy is called.
@@ -60,13 +67,15 @@ export class State {
   setCondition(key: string, enabled: boolean): void {
     this.#write(() => {
       if (typeof enabled !== "boolean") throw new TypeError("Expected a boolean condition");
-      this.#conditions.set(name(key), enabled);
+      this.#conditions.set(name(key, "setCondition.name"), enabled);
     });
   }
 
   setLimit(key: string, limit: number): void {
     this.#write(() => {
-      this.#pools.set(name(key), { limit: integer(limit, "limit"), used: this.#pools.get(key)?.used ?? 0 });
+      this.#pools.set(name(key, "setLimit.name"), {
+        limit: integer(limit, `limit for ${key}`), used: this.#pools.get(key)?.used ?? 0,
+      });
     });
   }
 
@@ -93,6 +102,7 @@ export class State {
 
   #index(id: string, old?: Definition, next?: Definition) {
     for (const [kind, index] of this.#reverse) {
+      if (old?.[kind] === next?.[kind]) continue;
       const before = weights(old, kind);
       const after = weights(next, kind);
       for (const target of before.keys()) {
@@ -148,31 +158,35 @@ export class State {
 
   // A patch replaces only its supplied fields; a supplied list or quota table is complete.
   #edit(input: Edit) {
-    const { add = [], update = [], remove = [] } = record(input, ["add", "update", "remove"]);
-    const removed = this.#targets(remove, true);
+    const { add = [], update = [], remove = [] } = record(input, "edit", ["add", "update", "remove"]);
+    const removed = this.#targets(remove, "edit.remove", true);
     const changes = new Map<string, Definition>();
-    for (const item of items(add)) {
-      const task = definition(item);
+    for (const [index, item] of items(add, "edit.add").entries()) {
+      const task = definition(readTask(item, `edit.add[${index}]`, "add"));
       if (changes.has(task.id) || this.#tasks.has(task.id) || this.#retired.has(task.id)) {
         throw new Error(`Duplicate task ${task.id}`);
       }
       changes.set(task.id, task);
     }
-    for (const item of items(update)) {
-      const patch = record(item);
-      const id = name(patch.id);
+    for (const [index, item] of items(update, "edit.update").entries()) {
+      const patch = readTask(item, `edit.update[${index}]`, "update");
+      const { id } = patch;
       const entry = this.#entry(id);
       if (removed.has(id) || changes.has(id)) throw new Error(`Conflicting edits for ${id}`);
       if (!waiting(entry.status)) throw new Error(`Cannot edit ${entry.status} task ${id}`);
       changes.set(id, definition(patch, entry.task));
     }
-    for (const task of changes.values()) this.#checkQuotas(task);
+    for (const task of changes.values()) {
+      if (task.uses !== this.#tasks.get(task.id)?.task.uses) this.#checkQuotas(task);
+    }
     this.#checkReferences(removed, changes);
     validateEdges(changes, this.#tasks, removed);
 
     this.#drop(removed);
+    const checkDependencies: string[] = [];
     for (const [id, task] of changes) {
       const previous = this.#tasks.get(id);
+      if (task.dependsOn.length && task.dependsOn !== previous?.task.dependsOn) checkDependencies.push(id);
       this.#index(id, previous?.task, task);
       if (previous) previous.task = task;
       else {
@@ -182,24 +196,24 @@ export class State {
         this.#status(entry, "pending");
       }
     }
-    const blocked = this.#propagate(changes.keys());
+    const blocked = this.#propagate(checkDependencies);
     return { changed: [...changes.keys()], removed: [...removed], blocked };
   }
 
-  #targets(input: unknown, pendingOnly: boolean) {
-    const values = items(input).map(name);
-    const ids = new Set(values);
-    if (ids.size !== values.length) throw new Error("Duplicate target ID");
-    for (const id of ids) {
+  #targets(input: unknown, path: string, pendingOnly: boolean) {
+    const ids = new Set<string>();
+    for (const id of names(input, path)) {
+      if (ids.has(id)) throw new Error(`${path}: duplicate target ${id}`);
       const { status } = this.#entry(id);
-      if (pendingOnly && !waiting(status)) throw new Error(`Cannot modify ${status} task ${id}`);
+      if (pendingOnly && !waiting(status)) throw new Error(`${path}: cannot modify ${status} task ${id}`);
+      ids.add(id);
     }
     return ids;
   }
 
   cleanup(ids: readonly string[]) {
     return this.#write(() => {
-      const removed = this.#targets(ids, false);
+      const removed = this.#targets(ids, "cleanup", false);
       for (const id of removed) {
         const { status } = this.#entry(id);
         if (waiting(status) || status === "running") throw new Error(`Task ${id} is not terminal`);
@@ -213,7 +227,7 @@ export class State {
   #pause(ids: readonly string[], status: "pending" | "paused") {
     return this.#write(() => {
       const changed: string[] = [];
-      for (const id of this.#targets(ids, true)) {
+      for (const id of this.#targets(ids, status === "paused" ? "pause" : "resume", true)) {
         const entry = this.#entry(id);
         if (entry.status === status) continue;
         this.#status(entry, status);
@@ -231,7 +245,7 @@ export class State {
       const stopped: string[] = [];
       const running: string[] = [];
       // Stop the entire target set before cascading into other dependants.
-      for (const id of this.#targets(ids, false)) {
+      for (const id of this.#targets(ids, "stop", false)) {
         const entry = this.#entry(id);
         if (entry.status === "running") running.push(id);
         if (!waiting(entry.status)) continue;
@@ -258,10 +272,16 @@ export class State {
       }
     }
     for (const id of queue) {
-      for (const source of this.#reverse.get("dependsOn")!.get(id)?.keys() ?? []) {
+      const dependants = this.#reverse.get("dependsOn")!.get(id);
+      if (!dependants) continue;
+      // Edge insertion order changes after edits and index rebuilds; task order does not.
+      const affected: Entry[] = [];
+      for (const source of dependants.keys()) {
         const entry = this.#entry(source);
-        if (waiting(entry.status)) block(entry);
+        if (waiting(entry.status)) affected.push(entry);
       }
+      if (affected.length > 1) affected.sort((a, b) => a.order - b.order);
+      for (const entry of affected) block(entry);
     }
     return blocked;
   }
@@ -271,28 +291,33 @@ export class State {
     return entry ? { ...entry } : null;
   }
 
-  #matching(query: Query): Iterable<string> {
-    const filters = record(query, ["status", ...relations]);
+  #matching(query: Query, entries?: Entry[]): number {
+    const filters = record(query, "filter", ["status", ...relations]);
     const groups: (Set<string> | Bucket)[] = [];
     for (const [kind, index] of this.#reverse) {
-      if (kind in filters) groups.push(index.get(name(filters[kind])) ?? new Set<string>());
+      if (kind in filters) groups.push(index.get(name(filters[kind], `filter.${kind}`)) ?? new Set<string>());
     }
-    if ("status" in filters) groups.push(this.#byStatus.get(statusOf(filters.status)) ?? new Set<string>());
-    if (!groups.length) return this.#tasks.keys();
+    if ("status" in filters) groups.push(this.#byStatus.get(statusOf(filters.status, "filter.status")) ?? new Set<string>());
     groups.sort((a, b) => a.size - b.size);
-    const [first, ...others] = groups;
-    if (!others.length) return first!.keys();
-    return [...first!.keys()].filter(id => others.every(group => group.has(id)));
+    const first = groups.shift() ?? this.#tasks;
+    if (!entries && !groups.length) return first.size;
+    let total = 0;
+    for (const id of first.keys()) {
+      if (groups.length && !groups.every(group => group.has(id))) continue;
+      entries?.push(this.#entry(id));
+      total++;
+    }
+    return total;
   }
 
   query(filter: Query = {}): string[] {
-    return [...this.#matching(filter)].map(id => this.#entry(id)).sort(rank).map(entry => entry.task.id);
+    const entries: Entry[] = [];
+    this.#matching(filter, entries);
+    return entries.sort(rank).map(entry => entry.task.id);
   }
 
   count(filter: Query = {}): number {
-    let total = 0;
-    for (const _ of this.#matching(filter)) total++;
-    return total;
+    return this.#matching(filter);
   }
 
   usage() {
@@ -309,7 +334,7 @@ export class State {
     if (status !== "pending") yield { kind: "status", status };
     if (!waiting(status) && status !== "blocked") return;
     for (const kind of ["dependsOn", "observes"] as const) {
-      for (const id of new Set(task[kind])) {
+      for (const id of distinct(task[kind])) {
         const other = this.#entry(id).status;
         if (waiting(other) || other === "running" || (kind === "dependsOn" && unsuccessful(other))) {
           yield { kind, id, status: other };
@@ -317,13 +342,13 @@ export class State {
       }
     }
     if (status === "blocked") return;
-    for (const key of new Set(task.requires)) {
+    for (const key of distinct(task.requires)) {
       if (!this.#conditions.get(key)) yield { kind: "condition", name: key };
     }
     if (this.#maxParallel !== null && this.#running.size >= this.#maxParallel) {
       yield { kind: "global", used: this.#running.size, limit: this.#maxParallel };
     }
-    for (const key of new Set(task.mutex)) {
+    for (const key of distinct(task.mutex)) {
       const owner = this.#locks.get(key);
       if (owner !== undefined) yield { kind: "mutex", name: key, owner };
     }
@@ -376,7 +401,7 @@ export class State {
 
   #occupy(task: Definition, run: string): Ticket {
     const ticket = Object.freeze({ id: task.id, run });
-    for (const key of new Set(task.mutex)) {
+    for (const key of distinct(task.mutex)) {
       if (this.#locks.has(key)) throw new Error(`Conflicting holders for mutex ${key}`);
       this.#locks.set(key, task.id);
     }
@@ -407,7 +432,7 @@ export class State {
     });
   }
 
-  snapshot(): Snapshot {
+  #snapshotHeader(): Omit<Snapshot, "tasks"> {
     return {
       version: 1,
       lastRun: this.#run,
@@ -415,18 +440,26 @@ export class State {
       maxParallel: this.#maxParallel,
       limits: Object.fromEntries([...this.#pools].map(([key, pool]) => [key, pool.limit])),
       conditions: Object.fromEntries(this.#conditions),
+    };
+  }
+
+  snapshot(): Snapshot {
+    return {
+      ...this.#snapshotHeader(),
       tasks: structuredClone([...this.#tasks.values()]),
     };
   }
 
   static restore(input: unknown): State {
-    const { version, lastRun, retired, tasks, ...config } = readSnapshot(input);
-    const state = new State(config);
-    state.#run = lastRun;
-    state.#retired = new Set(retired);
-    const definitions = new Map(tasks.map(({ task }) => [task.id, task]));
-    const postorder = validateEdges(definitions, state.#tasks, new Set());
-    for (const entry of tasks) {
+    return State.#rebuild(readSnapshot(input));
+  }
+
+  static #rebuild(snapshot: Snapshot): State {
+    const state = new State();
+    state.#configure(snapshot);
+    state.#run = snapshot.lastRun;
+    state.#retired = new Set(snapshot.retired);
+    for (const entry of snapshot.tasks) {
       const { task, status } = entry;
       state.#checkQuotas(task);
       state.#tasks.set(task.id, entry);
@@ -435,11 +468,14 @@ export class State {
       // A later limit reduction may leave the graph over capacity.
       if (status === "running" && entry.run !== null) state.#occupy(task, entry.run);
     }
-    validateHistory(state.#tasks, postorder);
     return state;
   }
 
   fork(): State {
-    return State.restore(this.snapshot());
+    // Definitions are deeply frozen. Only mutable entries and execution tickets need new identities.
+    return State.#rebuild({
+      ...this.#snapshotHeader(),
+      tasks: Array.from(this.#tasks.values(), entry => ({ ...entry })),
+    });
   }
 }
