@@ -5,6 +5,7 @@
   "metadata": {},
   "sourceRevision": {
     "entries": {
+      "261214-defer-blocked-candidates": "sha256:a84501fdbdd0bc19693641f76dc735b2ea49de722be8d8e63689d1300ca9ab99",
       "261214-derive-ordered-ready-index": "sha256:9bb1e3923f18e6968c720175f98028bc8af87a92311297014d4112ae4ae367d0",
       "261214-keep-scheduling-in-passive-state": "sha256:33a4bc92de8d863c0ba425d18bec79e5d80d66a149ef5094a163a0c4e9b3cd9e",
       "261214-observe-host-workflows-on-demand": "sha256:2651dc013c34cfcc5d34ec099776983ed7bdc5a5645a7ce232a8e65d35eaa758",
@@ -15,6 +16,23 @@
     "metadata": "sha256:f072a7f67ac9bc191153034906027cabefa5e80bd40e104327b177a6bf9e0d0f"
   },
   "entries": {
+    "261214-defer-blocked-candidates": {
+      "name": "defer-blocked-candidates",
+      "sourcePath": "261214-defer-blocked-candidates.md",
+      "title": "按实际阻塞原因延迟复查就绪任务",
+      "status": "active",
+      "alignment": "aligned",
+      "createdAt": "2026-12-14T14:28:09Z",
+      "purpose": "让连续选择跳过仍受阻的任务，保留可用项的优先顺序。",
+      "background": "重复扫描长受阻前缀会放大选择成本，条件每次波动都刷新所有引用者也会产生大量写入。",
+      "decision": "只记一次实际失败，在可能恢复后按需复查；仅凭共同阻塞证据跳过整组。",
+      "tags": [
+        "admission",
+        "indexing",
+        "scheduling"
+      ],
+      "relations": []
+    },
     "261214-derive-ordered-ready-index": {
       "name": "derive-ordered-ready-index",
       "sourcePath": "261214-derive-ordered-ready-index.md",

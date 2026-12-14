@@ -8,7 +8,7 @@ import {
   checkpoint, checksum, deltaFor, readDelta,
   type Change, type Commit, type Configuration, type Delta, type Mutation, type Preview,
 } from "./delta.ts";
-import { rank, Ready } from "./ready.ts";
+import { rank, Ready, type Blocker } from "./ready.ts";
 
 export type { Edit, Entry, Query, Reason, Snapshot, StateOptions, Status, Task } from "./model.ts";
 export type { Change, Commit, Delta, Mutation, Preview } from "./delta.ts";
@@ -121,13 +121,22 @@ export class State {
     switch (change.kind) {
       case "condition":
         if (this.#conditions.get(change.name) === change.enabled) return unchanged;
-        return { change, publish: () => { this.#conditions.set(change.name, change.enabled); } };
+        return {
+          change,
+          publish: () => {
+            this.#conditions.set(change.name, change.enabled);
+            if (change.enabled) this.#ready.notify("condition", change.name);
+          },
+        };
       case "limit": {
         const pool = this.#pools.get(change.name);
         if (pool?.limit === change.limit) return unchanged;
         return {
           change,
-          publish: () => { this.#pools.set(change.name, { limit: change.limit, used: pool?.used ?? 0 }); },
+          publish: () => {
+            this.#pools.set(change.name, { limit: change.limit, used: pool?.used ?? 0 });
+            if (pool && change.limit > pool.limit) this.#ready.notify("quota", change.name);
+          },
         };
       }
       case "maxParallel":
@@ -266,7 +275,7 @@ export class State {
       const previous = this.#tasks.get(id)?.task;
       if (!previous) orders.set(id, ++order);
       if (previous?.dependsOn === task.dependsOn) {
-        if (previous.observes !== task.observes || previous.priority !== task.priority) refresh.add(id);
+        if (previous.observes !== task.observes) refresh.add(id);
         continue;
       }
       refresh.add(id);
@@ -296,8 +305,12 @@ export class State {
         for (const [id, task] of changes) {
           const previous = this.#tasks.get(id);
           this.#index(id, previous?.task, task);
-          if (previous) previous.task = task;
-          else {
+          if (previous) {
+            // Keep the old heap key stable until this candidate leaves its slot.
+            const entry = { ...previous, task };
+            this.#tasks.set(id, entry);
+            if (!refresh.has(id)) this.#ready.retarget(entry);
+          } else {
             const entry: Entry = { task, order: orders.get(id)!, status: "pending", run: null };
             this.#tasks.set(id, entry);
             this.#status(entry, "pending");
@@ -503,20 +516,24 @@ export class State {
     return this.#maxParallel !== null && this.#running.size >= this.#maxParallel;
   }
 
-  #available({ task }: Entry) {
-    for (const key of task.requires) if (!this.#conditions.get(key)) return false;
-    for (const key of task.mutex) if (this.#locks.has(key)) return false;
-    for (const [key, amount] of Object.entries(task.uses)) {
-      const pool = this.#pools.get(key)!;
-      if (amount > pool.limit - pool.used) return false;
+  #available(name: string) {
+    const { limit, used } = this.#pools.get(name)!;
+    return limit - used;
+  }
+
+  #blocker({ task }: Entry): Blocker | null {
+    for (const name of task.requires) if (!this.#conditions.get(name)) return { kind: "condition", name };
+    for (const name of task.mutex) if (this.#locks.has(name)) return { kind: "mutex", name };
+    for (const [name, amount] of Object.entries(task.uses)) {
+      if (amount > this.#available(name)) return { kind: "quota", name, amount };
     }
-    return true;
+    return null;
   }
 
   #eligible(): string[] {
     const candidates: Entry[] = [];
     for (const entry of this.#ready.entries()) {
-      if (this.#available(entry)) candidates.push(entry);
+      if (!this.#blocker(entry)) candidates.push(entry);
     }
     return candidates.sort(rank).map(entry => entry.task.id);
   }
@@ -531,7 +548,7 @@ export class State {
       if (this.#full()) return empty;
       let selected: Entry | undefined;
       if (policy === undefined) {
-        selected = this.#ready.first(entry => this.#available(entry));
+        selected = this.#ready.first(entry => this.#blocker(entry), name => this.#available(name));
       } else {
         const candidates = this.#eligible();
         if (!candidates.length) return empty;
@@ -594,8 +611,14 @@ export class State {
       change: { kind, id, blocked: Object.freeze(blocked) },
       publish: () => {
         this.#running.delete(id);
-        for (const key of entry.task.mutex) this.#locks.delete(key);
-        for (const [key, amount] of Object.entries(entry.task.uses)) this.#pools.get(key)!.used -= amount;
+        for (const key of distinct(entry.task.mutex)) {
+          this.#locks.delete(key);
+          this.#ready.notify("mutex", key);
+        }
+        for (const [key, amount] of Object.entries(entry.task.uses)) {
+          this.#pools.get(key)!.used -= amount;
+          this.#ready.notify("quota", key);
+        }
         this.#status(entry, kind);
         this.#finish([id], blocked);
         return true;

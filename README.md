@@ -21,7 +21,7 @@ if (ticket) state.settle(ticket); // 模拟宿主收到成功结果
 console.log(state.eligible()); // ['publish']，等待宿主再次选择
 ```
 
-`eligible()` 只查看候选。`select()` 选中时立即占用所需额度，宿主用返回的原票据结算。票据为 `null` 表示没有候选或策略主动等待。宿主根据条件变化和回执决定何时再选。
+只取下一项用 `select()`，查看当前全部可选项用 `eligible()`。选中时立即占用所需互斥和额度，宿主用返回的原票据结算。`result` 为 `null` 只表示本次没有选中任务，不能据此判定整张图已完成。宿主根据条件变化和回执决定何时再选。
 
 ## 按操作查阅
 
@@ -40,8 +40,9 @@ console.log(state.eligible()); // ['publish']，等待宿主再次选择
 
 | 目的 | 阅读入口 |
 | --- | --- |
-| 手动观察调度 | [工作流命令与观察点](workflows/README.md)涵盖重复回执、策略等待和在途恢复 |
+| 手动观察调度 | [工作流命令与观察点](workflows/README.md)涵盖重复回执、策略等待、[调额与改锁](workflows/admission.ts)和在途恢复 |
 | 理解宿主与内核的分工 | [被动调度](docs/decisions/261214-keep-scheduling-in-passive-state.md)、[在线改图](docs/decisions/261214-rebuild-for-dynamic-graphs.md)、[状态增量与预演](docs/decisions/261214-return-state-deltas-to-host.md) |
-| 查已采用的索引设计 | [双向稀疏索引](docs/decisions/261214-share-sparse-relation-index.md)负责关系反查，[有序就绪索引](docs/decisions/261214-derive-ordered-ready-index.md)加速选择 |
-| 评估候选优化 | [动态准入综合实验](docs/investigations/261214-integrate-admission.md)说明何时能跳过整组等待项、何时仍须逐项检查。实验原型仅供复核 |
+| 查关系与前置进度 | [双向稀疏索引](docs/decisions/261214-share-sparse-relation-index.md)负责关系反查，[有序就绪索引](docs/decisions/261214-derive-ordered-ready-index.md)维护前置已满足的待选顺序 |
+| 读当前默认选择实现 | [State](src/state.ts)判断实时约束，[Ready](src/ready.ts)跳过仍受阻的项。见[何时可以延迟复查整组](docs/decisions/261214-defer-blocked-candidates.md) |
+| 复核实验与反例 | [动态准入综合实验](docs/investigations/261214-integrate-admission.md)对比 `6b64d92` 基线与四种原型，计数不代表当前实现 |
 | 回查历史依据 | [接口走查（8a788a4）](docs/resources/state-walkthrough.md)、[vibe-check 来源与反例](docs/resources/vibe-check.md) |

@@ -25,6 +25,16 @@
 
 等待组第一次返回 `null` 时有候选；第二次若发出队首 `local`，就没有按首选派发。对照：只把 `limits.submit` 改为 `2`，S1 在途时两组就应发出 S2。
 
+## 动态准入：改锁还是等待
+
+`node workflows/admission.ts` 观察[默认选择如何跳过受阻的队首](admission.ts)。`large` 优先级高，需要两份 `submit`；`small` 只要一份。两项都要求开关 A 和互斥锁 `writer`。
+
+1. A 关闭时有两份额度也选不到任务。先把额度降到零再打开 A，仍应空选。恢复两份时，两项都能执行，预演应选优先级更高的 `large`，尽管 `small` 先加入。预演不占额度，降到一份后实际选择应跳过 `large`，选中 `small`。
+2. 上限升到 3，扣掉 `small` 的一份，余量刚好够 `large`。分支仍应空选，因为 `small` 持有 `writer`。把 `large` 改用 `backup` 后，下一次就应选中它。
+3. 原图没有改锁，分支的选择不算实际派发。原图仍应空选，直到回收 `small` 才能选中 `large`。
+
+对照：只把 `expanded` 改为 `2`。分支改锁后仍只剩一份，应空选；原图回收后有两份，仍能选中 `large`。
+
 ## 改边与在途恢复
 
 `node workflows/restore.ts` 观察[快照续接增量与单次预演](restore.ts)。在 `source`、`publish` 都待发时保存快照并分出推演图。两边分别选中 `source`，只保存原图的选择和改边两次增量。

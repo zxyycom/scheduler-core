@@ -2,10 +2,15 @@
 
 从 [src/state.ts](../../src/state.ts) 导入 `State` 及公开类型。调用同步完成，宿主对同一实例串行操作。第一次使用见[选择与结算示例](../../README.md#从一次选择开始)。
 
-`pending` 和 `paused` 合称为**待发项**。只有 `pending` 可能入选。暂时缺少额度或等待开关不会改变任务状态。
+`pending` 和 `paused` 合称为**待发项**。只有 `pending` 可能入选。区分以下两步：
+
+1. **就绪**：`pending` 项的成功依赖和结束观察都已满足。
+2. **可选**：就绪项还须通过当前的全局并行数、开关、互斥和额度检查。暂时受阻仍是 `pending`，不会因此变成 `blocked`。
+
+任务怎样离开待发状态：
 
 - 选中后任务进入 `running`，宿主结算后转为 `succeeded` 或 `failed`。
-- 待发项被停止时转为 `stopped`，因前置未成功而被阻断时转为 `blocked`。这两种都是终态。
+- 待发项被停止时转为 `stopped`；若 `dependsOn` 指向的任务已结束但未成功，待发项转为 `blocked`。这两种都是终态。
 
 ## 操作结果与状态增量
 
@@ -84,7 +89,7 @@ console.log(state.eligible()); // ['new']
 
 `filter` 可组合 `status`、`dependsOn`、`observes`、`requires`、`mutex`、`uses`。每类关系填一个目标名，字段间取交集。重复引用只计一个成员；同名开关、任务、互斥和额度分开查。
 
-例如 `query({ status: 'pending', uses: 'submit' })` 命中声明该额度且未暂停的待发项。即使 `usage().quotas.submit.used` 已达到上限，查询仍会返回这些 ID，`eligible()` 则会排除它们。
+例如 `query({ status: 'pending', uses: 'submit' })` 命中声明该额度且未暂停的待发项，即使前置未齐或余额不足也会返回。`eligible()` 只列此刻可选的项。释放额度或重开开关后可直接查询，无需先调用 `select()` 刷新。
 
 诊断按 `kind` 读取：`status` 给出当前状态；`dependsOn`、`observes` 给出前置 `id` 和 `status`；`condition` 给出关闭的 `name`；`mutex` 给出 `name` 和 `owner`；`global` 给出 `used`、`limit`；`quota` 另有 `name`、`amount`。可能同时出现多个原因。诊断是当下事实，不是对后续选择的预留。
 
@@ -96,19 +101,23 @@ console.log(state.eligible()); // ['new']
 | `limits`：名称到非负安全整数 | `setLimit(name, limit)` | 定义或调整具名额度。只限制声明该额度的任务 |
 | `maxParallel`：非负安全整数或 `null` | `setMaxParallel(limit)` | 限制全部在途任务数，包括未声明额度的任务。`0` 暂停新派发，`null` 取消上限 |
 
-这三个设置操作的 `result` 为 `undefined`，是否有变化看 `delta`。关闭开关或降低上限都保留在途占用，`used` 可暂时高于 `limit`。
+这三个设置操作的 `result` 为 `undefined`，是否有变化看 `delta`。关闭开关或降低上限都保留在途占用。任务在每个申请的额度池中都须满足 `申请量 <= limit - used`。降额后余额可为负，未申请该池的任务不受它限制。
 
-1. `select()` 默认选优先级最高的可用项，同级按加入顺序。`select(policy)` 在有候选时将本次有序、只读的候选 ID 数组交给同步策略。策略返回其中一个 ID 或 `null`；非法选择或重入修改当前实例会抛错。
-2. 无候选或策略等待时 `result` 为 `null`，不预留资源。选中时一次取得全部互斥和额度，任务进入 `running`，`result` 为原票据 `{ id, run }`。宿主负责实际执行。
+1. `select()` 取当前可选项中优先级最高的一项，同级按首次加入顺序。受阻项恢复后按原顺序竞争，不排到队尾。`select(policy)` 将与 `eligible()` 相同的完整有序 ID 列表以只读数组交给同步策略。策略返回其中一个 ID 或 `null`；非法选择或重入修改当前实例会抛错。
+2. 全局满载或没有可选项时不调用策略。此时以及策略主动等待时，`result` 都为 `null`，不预留资源。选中时一次取得全部互斥和额度，任务进入 `running`，`result` 为原票据 `{ id, run }`。宿主负责实际执行。
 3. `settle(ticket, ok = true)` 的 `ok` 指任务是否成功，`result` 指结算是否受理。原票据首次结算时 `result` 为 `true`，任务转为 `succeeded` 或 `failed`，释放该次全部占用。副本、其他实例的票据或重复回执得到 `false`，占用不变。
 
-只需下一项时直接用 `select()`。全局并行数已满时可直接空选。否则从按优先级和加入顺序排列的就绪项中，逐项检查当前开关、互斥与额度，找到首个合法项即停。就绪只表示两类前置关系已满足，排在前面但受动态约束的项仍需跳过。`eligible()` 和自定义策略需要完整候选列表，不能按取首项估算成本。
+例如 `large` 优先级更高，申请两份 `submit`，`small` 只申请一份，两者共用 `writer`。其他条件都满足、余额只有一份时，默认选中 `small`。随后把上限升至三份，扣除 `small` 占用的一份，余额刚好够 `large`。但它仍要等 `small` 释放互斥，或改用空闲的锁。见[调额与改锁示例](../../workflows/admission.ts)。
+
+只需下一项时直接用 `select()`。默认选择能跳过已知仍受阻的项，找到首个合法项即停。`eligible()` 和自定义策略需要完整列表，不能按取首项估算成本。
 
 宿主若需分时释放资源，应划分可单独结算的操作。结算后由宿主再次调用 `select()`。
 
 ## 单操作预演
 
-预演直接返回 `Delta | null`。非空预演的 `identity` 为 `null`，描述拟发生的变化；原图、占用和票据保持不变。返回 `null` 表示没有变化可提交。连续试多步时用[分支](#快照与分支)。
+预演直接返回 `Delta | null`，不改变任务图、占用、票据或 `revision`。非空预演的 `identity` 为 `null`，描述拟发生的变化；返回 `null` 表示没有变化可提交。连续试多步时用[分支](#快照与分支)。
+
+预演选择按调用时的条件和余额判断，不签发票据。内部等待位置可在预演时更新，不写入快照或增量。
 
 把 `{ preview: true }` 放在操作参数之后。默认选择写作 `state.select(undefined, { preview: true })`，指定策略时用策略函数替换 `undefined`。结算写作 `state.settle(ticket, ok, { preview: true })`，其中 `ok` 是任务是否成功。
 
