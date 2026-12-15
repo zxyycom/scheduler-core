@@ -29,7 +29,7 @@ relations:
 
 **原型对照**：随附脚本将同一事件序列分别交给全序扫描、队首原型和基线 `State`。全序扫描按优先级降序、同级加入顺序检查剩余任务，返回首个可用 ID 或 `null`。原型按首次未满足的 A、B 或额度申请量挂队；每轮扫描非空等待队列，用普通队首和已解除阻塞的队首建临时竞争堆。`State` 每轮设置开关和额度上限，选中即成功结算，以此模拟给定的剩余额度。
 
-在子仓库根目录运行 `node docs/investigations/_resources/261214-evaluate-waiting-queue-heads/queue-heads.mjs --state` 复核三方选择。省略 `--state` 可脱离当前源码复核原型与全序对照。脚本只在手动运行时执行。下表的全序检查数来自对照算法，基线 `State` 只参与逐轮结果核对；其真实路径计数另列。
+在本仓根目录运行 `node docs/investigations/_resources/261214-evaluate-waiting-queue-heads/queue-heads.mjs --state` 复核三方选择。省略 `--state` 可脱离当前源码复核原型与全序对照。脚本只在手动运行时执行。下表的全序检查数来自对照算法，基线 `State` 只参与逐轮结果核对；其真实路径计数另列。
 
 ## 调查结果与边界
 

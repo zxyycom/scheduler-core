@@ -2,6 +2,8 @@
 
 本页保留 `zxyycom/vibe-check` 静态调度器的来源、实验和反例，用于回查本库的设计依据。当前接口见 [State 操作参考](state.md)，核对当前行为按需运行[手动工作流](../../workflows/README.md)。[接口走查](state-walkthrough.md)只记录 `8a788a4` 的观察。
 
+下文直接列出静态图的约束、反例和本库的处理方式。只有核对旧实现的原始代码时才需要另查公开工具 `vibe-check`。
+
 ## 旧仓定位
 
 在原仓执行 `git show <提交>:<路径>`。下列代码格式的路径均相对原仓根目录。决策和调查用完整 ID 定位：去掉开头的六位日期和连字符，加 `.md`，分别在 `docs/decisions/` 和 `docs/investigations/` 下查找。已归档决策在 `docs/decisions/archive/`。

@@ -177,8 +177,8 @@
     "entries": {
       "261214-compare-admission-groups": "sha256:8e4599478d35fbe84a102f7c547988f54443eecef1ca3760f1311728faf98c57",
       "261214-compare-scheduler-algorithm-costs": "sha256:26a4eb37584760b53330b6a87b2be6ecab24a6d5e34abd6829849f678b85103a",
-      "261214-count-stable-requires": "sha256:724cce8c06bf1fb57f5f102a76c34df6f39a392174a50bf7ee8134304f2d3dfb",
-      "261214-evaluate-waiting-queue-heads": "sha256:30bf996517a5b2bd726e0397e29103be9ada1a15a8754513a2e5dc19ad143bb5",
+      "261214-count-stable-requires": "sha256:892ea06e374ffa67d42b50975f4cede59268f38acf0d2f3df9eeebe5cab54a78",
+      "261214-evaluate-waiting-queue-heads": "sha256:da93933e7a10bedfe16c027fa705684dba23f90f5b552a3316b647ac61cbc2ba",
       "261214-integrate-admission": "sha256:77c064046388ac8ae32ef6365e219e69616925378476bc6730ea2fb1acc2a2b7",
       "261214-measure-quota-pruning": "sha256:948bfa4d214d396b04507be982b7359f1888637af8b1b0d3bf6b1c2b32b71448",
       "261214-survey-dynamic-admission": "sha256:52b2d32a6750610c688cab918e37b65ca92104587046db6920650a6f4ea7ff13"
