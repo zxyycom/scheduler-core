@@ -4,7 +4,7 @@
 
 ## 版本与计数口径
 
-- 本库 `d4251064bbd298e6b18881415ae78d4c83b7fd64`：从[旧仓来源与反例](../../../resources/vibe-check.md)核对[动态图编辑](../../../decisions/261214-rebuild-for-dynamic-graphs.md)、[稀疏关系索引](../../../decisions/261214-share-sparse-relation-index.md)和[被动调度](../../../decisions/261214-keep-scheduling-in-passive-state.md)。下文行号对应 `git show d425106:src/state.ts` 与 `git show d425106:src/model.ts`。
+- 本库 `d4251064bbd298e6b18881415ae78d4c83b7fd64`：从[旧仓来源与反例](../../../resources/vibe-check.md)核对[动态图编辑](../../../decisions/261214-rebuild-for-dynamic-graphs.md)、[稀疏关系索引](../../../decisions/261214-share-sparse-relation-index.md)和[被动调度](../../../decisions/archive/261214-keep-scheduling-in-passive-state.md)。下文行号对应 `git show d425106:src/state.ts` 与 `git show d425106:src/model.ts`。
 - 旧仓 `zxyycom/vibe-check` 固定于 `f43226c29838141e687167babde0eeac4de38f05`。以下 `S/` 代指 `src/project-run/task-scheduler/`，`A/` 代指 `S/admission-core/`。按仓内路径用 `git show <提交>:<路径>` 复查。旧决策、调查分别位于 `docs/decisions/`、`docs/investigations/`，文件名为所列 ID 去掉日期及首个连字符后加 `.md`。
 - 以源码推导为主。下列实测计数由主线程于 2026-12-14 提供，本报告核对路径与算式，未重跑。Node 24.20.0，`node:inspector/promises` 调用 `Profiler.startPreciseCoverage({callCount:true,detailed:true})`，建图后用 `takePreciseCoverage` 清零，执行后读取对应函数或循环块的 `count`。旧仓直接执行 `admission-core` 源码，进程内解析到工作区已有的 pnpm 依赖 `immutable` 5.1.9、`mnemonist` 0.40.4，后者从 CJS 默认对象适配 `Heap` 命名导出，源码未改。
 

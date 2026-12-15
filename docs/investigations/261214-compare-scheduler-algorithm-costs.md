@@ -24,7 +24,7 @@ relations: []
 
 ## 调查结果与边界
 
-**在 `d425106` 上，默认选择每轮都会遍历全部待发项**。即使每轮只有一项就绪，排空单链也要累计访问 `n(n+1)/2` 个待发项。后续引入的[有序就绪索引](../decisions/261214-derive-ordered-ready-index.md)改变了这条路径；其动态受阻成本另见[等待队首实验](261214-evaluate-waiting-queue-heads.md)。
+**在 `d425106` 上，默认选择每轮都会遍历全部待发项**。即使每轮只有一项就绪，排空单链也要累计访问 `n(n+1)/2` 个待发项。后续引入的[有序就绪索引](../decisions/archive/261214-derive-ordered-ready-index.md)改变了这条路径；其动态受阻成本另见[等待队首实验](261214-evaluate-waiting-queue-heads.md)。
 
 ### 实测操作
 

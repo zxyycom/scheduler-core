@@ -2,7 +2,7 @@
 
 在本库根目录用 Node 24 按问题选一条命令，无需安装依赖。对照各节的中间结果读日志或打断点。脚本缺少后续对照所需的预演结果或票据时会报错；正常退出只表示脚本跑完。
 
-各例模拟内存宿主。真实上游受理、落盘和外部对账由宿主另验。查调用方式见 [State 操作参考](../docs/resources/state.md)，查验证范围见[按需观察的理由](../docs/decisions/261214-observe-host-workflows-on-demand.md)。
+脚本串行调用本库的 `State`，用内存宿主模拟派发和回执。`eligible()` 只列候选，`select()` 取到票才算派发。JSON 往返不涉及落盘；进程重启、上游受理和外部对账由宿主另验。查调用方式见 [State 操作参考](../docs/resources/state.md)，查验证范围见[按需观察的理由](../docs/decisions/261214-observe-host-workflows-on-demand.md)。
 
 ## 共享开关与重复回执
 
@@ -38,6 +38,20 @@
 | 原图回收 `small` | 回收前 `null`，回收后 `large` | 分支改锁不影响原图，结算后锁可用 |
 
 对照：只把 `expanded` 改为 `2`。分支改锁后仍只剩一份，应空选；原图回收后有两份，仍能选中 `large`。
+
+## 降额后转交在途占用
+
+在本库根目录运行 [`node workflows/usage.ts`](usage.ts)。A 的 `uses` 起初是三份 GPU 和一份 CPU；选中后，这张表记录[当前占用](../docs/resources/state.md#运行中调整占用)。即使两项额度都已用满，不占额度的 B 仍能取票。GPU 上限降至一份时保存快照（版本 4）。
+
+| 操作 | 看什么 |
+| --- | --- |
+| A 保留一份 CPU，把 GPU 减到两份 | `ok: true`，版本 5。两份仍超上限，净减应获准 |
+| A 归还全部，B 申请三份 GPU | 只报 GPU 不足：`used: 2`、`limit: 1`、`amount: 1`。净增是一份，不能用归还的 CPU 抵扣。应为 `ok: false`、`delta: null`、版本 5；A 仍持有两份 GPU 和一份 CPU，B 仍为空表，`nextCPU` 不可选 |
+| B 先列，接手两份 GPU；A 只留 CPU | 预演后仍为版本 5，GPU 持有者仍为 A。提交后 `ok: true`，版本 6；GPU 总量仍为两份，持有者应只剩 B。只看总量会漏掉转交未生效 |
+| 从快照续接净减、转交两份增量 | 版本 6，A 只占 CPU，B 只占 GPU。两个候选都应受阻，首次实际选择也应为空 |
+| 依次结算 A、B | 结算 A 后只有 `nextCPU` 可选且应派发它，B 仍持有两份 GPU。脚本立即回收新票；结算 B 后才派发 `nextGPU`。各次结算应返回 `true`，最终两种用量均归零 |
+
+对照：只把结算顺序从 `[a, b]` 改为 `[b, a]`。应先派发 `nextGPU`，此时 A 仍占 CPU；再结算 A 才派发 `nextCPU`。
 
 ## 改边与在途恢复
 

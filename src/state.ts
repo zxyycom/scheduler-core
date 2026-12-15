@@ -1,27 +1,36 @@
 import {
-  changedFields, definition, flag, integer, items, name, names, options, readEdit, readSnapshot, record, relations,
-  statusOf, unsuccessful, validateEdges, waiting,
-  type Definition, type Edit, type Entry, type Query, type Reason, type Relation,
-  type Snapshot, type SnapshotData, type StateOptions, type Status, type Task,
+  changedFields, definition, flag, integer, items, name, names, options, readEdit, readSnapshot, readUses, record,
+  relations, sameUses, statusOf, unsuccessful, validateEdges, waiting,
+  type Definition, type Edit, type Entry, type Query, type QuotaReason, type Reason, type Relation,
+  type Snapshot, type SnapshotData, type StateOptions, type Status, type Task, type Uses,
 } from "./model.ts";
 import {
   checkpoint, checksum, deltaFor, readDelta,
-  type Change, type Commit, type Configuration, type Delta, type Mutation, type Preview,
+  type Change, type Commit, type Configuration, type Delta, type Mutation, type Preview, type UsageUpdate,
 } from "./delta.ts";
 import { rank, Ready, type Blocker } from "./ready.ts";
 
-export type { Edit, Entry, Query, Reason, Snapshot, StateOptions, Status, Task } from "./model.ts";
+export type { Edit, Entry, Query, Reason, Snapshot, StateOptions, Status, Task, Uses } from "./model.ts";
 export type { Change, Commit, Delta, Mutation, Preview } from "./delta.ts";
 
 export type Policy = (eligible: readonly string[]) => string | null;
 export type Ticket = Readonly<{ id: string; run: string }>;
+export type UsageRequest = Readonly<{ ticket: Ticket; uses: Uses }>;
+type Shortage = QuotaReason<number | string>;
+export type UsageResult = { ok: true } | { ok: false; reasons: Shortage[] };
 
 type Pool = { limit: number; used: number };
 type Bucket = Map<string, number>;
 type Mode = Preview | undefined;
+type SingleUsage<P extends Mode> = [ticket: Ticket, uses: Uses, mode?: P];
+type BatchUsage<P extends Mode> = [requests: readonly UsageRequest[], mode?: P];
 type Pending<T> = { change: Change; publish: () => T };
 type Plan<T> = Pending<T> | { change: null; result: T };
 type Graph = Pick<Extract<Change, { kind: "graph" }>, "add" | "update" | "remove">;
+
+function isUsageBatch(args: SingleUsage<Mode> | BatchUsage<Mode>): args is BatchUsage<Mode> {
+  return Array.isArray(args[0]);
+}
 
 function weights(task: Definition | undefined, kind: Relation): Bucket {
   if (!task) return new Map();
@@ -37,7 +46,6 @@ function distinct(keys: readonly string[]) {
 
 export class State {
   #conditions = new Map<string, boolean>();
-  #maxParallel: number | null = null;
   #pools = new Map<string, Pool>();
   #locks = new Map<string, string>();
   #tasks = new Map<string, Entry>();
@@ -61,8 +69,7 @@ export class State {
 
   get revision() { return this.#revision; }
 
-  #configure({ limits, conditions, maxParallel }: Required<StateOptions>) {
-    this.#maxParallel = maxParallel;
+  #configure({ limits, conditions }: Required<StateOptions>) {
     for (const [key, enabled] of Object.entries(conditions)) this.#conditions.set(key, enabled);
     for (const [key, limit] of Object.entries(limits)) this.#pools.set(key, { limit, used: 0 });
   }
@@ -139,9 +146,6 @@ export class State {
           },
         };
       }
-      case "maxParallel":
-        if (this.#maxParallel === change.limit) return unchanged;
-        return { change, publish: () => { this.#maxParallel = change.limit; } };
     }
   }
 
@@ -154,12 +158,6 @@ export class State {
   setLimit<P extends Mode = undefined>(key: string, limit: number, mode?: P) {
     return this.#mutate(mode, () => this.#configuration({
       kind: "limit", name: name(key, "setLimit.name"), limit: integer(limit, `limit for ${key}`),
-    }));
-  }
-
-  setMaxParallel<P extends Mode = undefined>(limit: number | null, mode?: P) {
-    return this.#mutate(mode, () => this.#configuration({
-      kind: "maxParallel", limit: limit === null ? null : integer(limit, "maxParallel"),
     }));
   }
 
@@ -198,9 +196,12 @@ export class State {
     }
   }
 
-  #checkQuotas(task: Definition) {
-    for (const key of Object.keys(task.uses)) {
-      if (!this.#pools.has(key)) throw new RangeError(`Unknown quota ${key} on ${task.id}`);
+  #checkQuotas({ id, uses }: Pick<Definition, "id" | "uses">, path?: string) {
+    for (const key of Object.keys(uses)) {
+      if (!this.#pools.has(key)) {
+        const location = path ? `${path}.uses: ` : "";
+        throw new RangeError(`${location}Unknown quota ${key} on ${id}`);
+      }
     }
   }
 
@@ -473,7 +474,6 @@ export class State {
   usage() {
     return {
       running: this.#running.size,
-      maxParallel: this.#maxParallel,
       quotas: Object.fromEntries([...this.#pools].map(([key, pool]) => [key, { ...pool }] as const)),
       mutex: Object.fromEntries(this.#locks),
     };
@@ -495,9 +495,6 @@ export class State {
     for (const key of distinct(task.requires)) {
       if (!this.#conditions.get(key)) yield { kind: "condition", name: key };
     }
-    if (this.#maxParallel !== null && this.#running.size >= this.#maxParallel) {
-      yield { kind: "global", used: this.#running.size, limit: this.#maxParallel };
-    }
     for (const key of distinct(task.mutex)) {
       const owner = this.#locks.get(key);
       if (owner !== undefined) yield { kind: "mutex", name: key, owner };
@@ -510,10 +507,6 @@ export class State {
 
   diagnose(id: string): Reason[] {
     return [...this.#reasons(this.#entry(id))];
-  }
-
-  #full() {
-    return this.#maxParallel !== null && this.#running.size >= this.#maxParallel;
   }
 
   #quotaBalance(name: string) {
@@ -539,13 +532,12 @@ export class State {
   }
 
   eligible(): string[] {
-    return this.#full() ? [] : this.#eligible();
+    return this.#eligible();
   }
 
   select<P extends Mode = undefined>(policy?: Policy, mode?: P) {
     return this.#mutate(mode, (): Plan<Ticket | null> => {
       const empty = { change: null, result: null };
-      if (this.#full()) return empty;
       let selected: Entry | undefined;
       if (policy === undefined) {
         selected = this.#ready.first(entry => this.#blocker(entry), name => this.#quotaBalance(name));
@@ -596,6 +588,79 @@ export class State {
     return ticket && ticket.run === run ? ticket : null;
   }
 
+  setUsage<P extends Mode = undefined>(...args: SingleUsage<P>): Mutation<UsageResult, P>;
+  setUsage<P extends Mode = undefined>(...args: BatchUsage<P>): Mutation<UsageResult, P>;
+  setUsage(...args: SingleUsage<Mode> | BatchUsage<Mode>) {
+    const batch = isUsageBatch(args);
+    if (args.length > (batch ? 2 : 3)) throw new TypeError("setUsage: unexpected argument");
+    return this.#mutate(batch ? args[1] : args[2], () => {
+      if (!batch) return this.#setUsage([this.#usageUpdate(args[0], args[1], "setUsage")]);
+      const updates = items(args[0], "setUsage").map((item, i) => {
+        const path = `setUsage[${i}]`;
+        const { ticket, uses } = record(item, path, ["ticket", "uses"], true);
+        return this.#usageUpdate(ticket, uses, path);
+      });
+      return this.#setUsage(updates, "setUsage");
+    });
+  }
+
+  #usageUpdate(ticket: unknown, uses: unknown, path: string): UsageUpdate {
+    const raw = record(ticket, `${path}.ticket`, ["id", "run"], true);
+    const current = this.#running.get(name(raw.id, `${path}.ticket.id`));
+    if (!current || current !== ticket) throw new Error(`${path}.ticket: expected original running ticket`);
+    return { id: current.id, run: current.run, uses: readUses(uses, `${path}.uses`) };
+  }
+
+  #setUsage(requests: readonly UsageUpdate[], batchPath?: string): Plan<UsageResult> {
+    const seen = new Set<string>();
+    const update: UsageUpdate[] = [];
+    // A transfer may exceed the safe integer range midway, even when its net change is zero.
+    const net = new Map<string, bigint>();
+    for (const [i, row] of requests.entries()) {
+      const { id, uses } = row;
+      const path = batchPath ? `${batchPath}[${i}]` : "setUsage";
+      if (seen.has(id)) throw new Error(`${path}: duplicate target ${id}`);
+      seen.add(id);
+      const before = this.#entry(id).task.uses;
+      if (sameUses(before, uses)) continue;
+      this.#checkQuotas(row, path);
+      update.push(Object.freeze(row));
+      for (const [key, n] of Object.entries(before)) net.set(key, (net.get(key) ?? 0n) - BigInt(n));
+      for (const [key, n] of Object.entries(uses)) net.set(key, (net.get(key) ?? 0n) + BigInt(n));
+    }
+    if (!update.length) return { change: null, result: { ok: true } };
+
+    const reasons: Shortage[] = [];
+    for (const [name, amount] of net) {
+      if (amount <= 0n) continue;
+      const { used, limit } = this.#pools.get(name)!;
+      if (amount > limit - used) {
+        reasons.push({
+          kind: "quota", name, used, limit,
+          amount: amount <= Number.MAX_SAFE_INTEGER ? Number(amount) : amount.toString(),
+        });
+      }
+    }
+    if (reasons.length) return { change: null, result: { ok: false, reasons } };
+    return {
+      change: { kind: "usage", update: Object.freeze(update) },
+      publish: () => {
+        for (const { id, uses } of update) {
+          const entry = this.#entry(id);
+          const next = definition({ id, uses }, entry.task);
+          this.#index(id, entry.task, next);
+          entry.task = next;
+        }
+        for (const [key, amount] of net) {
+          if (amount === 0n) continue;
+          this.#pools.get(key)!.used += Number(amount);
+          if (amount < 0n) this.#ready.notify("quota", key);
+        }
+        return { ok: true };
+      },
+    };
+  }
+
   settle<P extends Mode = undefined>(ticket: Ticket, ok = true, mode?: P) {
     return this.#mutate(mode, (): Plan<boolean> => {
       if (!ticket || this.#running.get(ticket.id) !== ticket) return { change: null, result: false };
@@ -630,7 +695,6 @@ export class State {
     return {
       lastRun: this.#run,
       retired: [...this.#retired],
-      maxParallel: this.#maxParallel,
       limits: Object.fromEntries([...this.#pools].map(([key, pool]) => [key, pool.limit])),
       conditions: Object.fromEntries(this.#conditions),
     };
@@ -653,7 +717,7 @@ export class State {
     for (const [i, value] of items(deltas, "deltas").entries()) {
       const path = `deltas[${i}]`;
       const delta = readDelta(value, path, state.#revision, state.#identity);
-      const plan = state.#replay(delta.change);
+      const plan = state.#replay(delta.change, `${path}.change`);
       // A syntactically valid record must also be the exact change forced by
       // this graph, including every newly blocked descendant and no no-ops.
       if (!plan.change) throw new Error(`${path}: empty state transition`);
@@ -662,9 +726,23 @@ export class State {
     return state;
   }
 
-  #replay(change: Change): Plan<unknown> {
+  #replay(change: Change, path: string): Plan<unknown> {
     switch (change.kind) {
-      case "condition": case "limit": case "maxParallel": return this.#configuration(change);
+      case "condition": case "limit": return this.#configuration(change);
+      case "usage": {
+        const target = `${path}.update`;
+        for (const [i, { id, run }] of change.update.entries()) {
+          if (!this.ticket(id, run)) {
+            throw new Error(`${target}[${i}].run: invalid running execution for ${id}`);
+          }
+        }
+        const plan = this.#setUsage(change.update, target);
+        if (!plan.change && !plan.result.ok) {
+          const quotas = plan.result.reasons.map(reason => reason.name);
+          throw new Error(`${target}: insufficient quota for net increase: ${quotas.join(", ")}`);
+        }
+        return plan;
+      }
       case "graph": return this.#edit(change);
       case "retired": return this.#cleanup(change.ids);
       case "paused": case "pending": return this.#pause(change.ids, change.kind);

@@ -15,7 +15,7 @@ relations:
 
 ## 形成时背景
 
-[前次调查](261214-compare-scheduler-algorithm-costs.md)在 `d425106` 上发现，默认派发每次都遍历待发任务。此后工作树引入[有序就绪索引](../decisions/261214-derive-ordered-ready-index.md)，前置未齐的任务不入堆，堆首可用就返回。但一批高优先级任务如果都在等同一开关，每次派发仍会重新检查这一批。前次没有测这个场景，两轮的计数对象也不同。
+[前次调查](261214-compare-scheduler-algorithm-costs.md)在 `d425106` 上发现，默认派发每次都遍历待发任务。此后工作树引入[有序就绪索引](../decisions/archive/261214-derive-ordered-ready-index.md)，前置未齐的任务不入堆，堆首可用就返回。但一批高优先级任务如果都在等同一开关，每次派发仍会重新检查这一批。前次没有测这个场景，两轮的计数对象也不同。
 
 ## 调查目的
 

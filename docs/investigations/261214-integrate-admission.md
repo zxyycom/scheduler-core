@@ -16,7 +16,7 @@ relations:
 
 ## 形成时背景
 
-[有序就绪索引](../decisions/261214-derive-ordered-ready-index.md)按优先级和加入顺序查找任务。排在前面的任务若持续受阻，每次默认选择都要重新检查它们。[前轮调查](261214-survey-dynamic-admission.md)分别试过延迟复查、分组和额度门槛，本轮将这些办法接入同一份 `State` 比较。
+[有序就绪索引](../decisions/archive/261214-derive-ordered-ready-index.md)按优先级和加入顺序查找任务。排在前面的任务若持续受阻，每次默认选择都要重新检查它们。[前轮调查](261214-survey-dynamic-admission.md)分别试过延迟复查、分组和额度门槛，本轮将这些办法接入同一份 `State` 比较。
 
 ## 调查目的
 

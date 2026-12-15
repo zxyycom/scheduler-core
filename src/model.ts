@@ -1,8 +1,9 @@
 export type StateOptions = {
   limits?: Readonly<Record<string, number>>;
   conditions?: Readonly<Record<string, boolean>>;
-  maxParallel?: number | null;
 };
+
+export type Uses = Readonly<Record<string, number>>;
 
 export type Task = {
   id: string;
@@ -11,7 +12,7 @@ export type Task = {
   observes?: readonly string[];
   requires?: readonly string[];
   mutex?: readonly string[];
-  uses?: Readonly<Record<string, number>>;
+  uses?: Uses;
 };
 
 export type Edit = {
@@ -41,13 +42,16 @@ export type Snapshot = SnapshotData & {
   checksum: string;
 };
 
+export type QuotaReason<Amount extends number | string = number> = {
+  kind: "quota"; name: string; used: number; limit: number; amount: Amount;
+};
+
 export type Reason =
   | { kind: "status"; status: Status }
   | { kind: "dependsOn" | "observes"; id: string; status: Status }
   | { kind: "condition"; name: string }
   | { kind: "mutex"; name: string; owner: string }
-  | { kind: "global"; used: number; limit: number }
-  | { kind: "quota"; name: string; used: number; limit: number; amount: number };
+  | QuotaReason;
 
 export function record(
   value: unknown, path: string, fields?: readonly string[], exact = false,
@@ -119,14 +123,17 @@ function amounts(value: unknown, path: string, minimum: number): Record<string, 
   ]));
 }
 
+export function readUses(value: unknown, path: string): Uses {
+  return Object.freeze(amounts(value, path, 1));
+}
+
 export function options(value: unknown, path = "options"): Required<StateOptions> {
-  const { limits = {}, conditions = {}, maxParallel = null } = record(value, path, ["limits", "conditions", "maxParallel"]);
+  const { limits = {}, conditions = {} } = record(value, path, ["limits", "conditions"]);
   return {
     limits: amounts(limits, `${path}.limits`, 0),
     conditions: Object.fromEntries(Object.entries(record(conditions, `${path}.conditions`)).map(([k, v]) => [
       name(k, `${path}.conditions key`), flag(v, `${path}.conditions.${k}`),
     ])),
-    maxParallel: maxParallel === null ? null : integer(maxParallel, `${path}.maxParallel`),
   };
 }
 
@@ -154,13 +161,18 @@ export function readTask(input: unknown, path: string, mode: "add" | "update" | 
   for (const key of lists) {
     if (raw[key] !== undefined) task[key] = Object.freeze(names(raw[key], `${path}.${key}`));
   }
-  if (raw.uses !== undefined) task.uses = Object.freeze(amounts(raw.uses, `${path}.uses`, 1));
+  if (raw.uses !== undefined) task.uses = readUses(raw.uses, `${path}.uses`);
   return task;
 }
 
 export function definition(task: Task, base?: Definition): Definition {
   const { id, ...fields } = task;
   return Object.freeze({ id, ...(base ?? defaults), ...fields });
+}
+
+export function sameUses(a: Uses, b: Uses): boolean {
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(key => Object.hasOwn(b, key) && a[key] === b[key]);
 }
 
 export function changedFields(task: Task, base: Definition): Readonly<Task> | null {
@@ -172,10 +184,7 @@ export function changedFields(task: Task, base: Definition): Readonly<Task> | nu
       patch[key] = list;
     }
   }
-  if (task.uses && (Object.keys(task.uses).length !== Object.keys(base.uses).length ||
-      Object.entries(task.uses).some(([key, n]) => base.uses[key] !== n))) {
-    patch.uses = task.uses;
-  }
+  if (task.uses && !sameUses(task.uses, base.uses)) patch.uses = task.uses;
   return Object.keys(patch).length === 1 ? null : Object.freeze(patch);
 }
 
@@ -308,14 +317,14 @@ function validateHistory(tasks: Map<string, Entry>, postorder: Set<string>, earl
 
 export function readSnapshot(value: unknown): Snapshot {
   const raw = record(value, "snapshot", [
-    "version", "revision", "identity", "checksum", "lastRun", "maxParallel", "limits", "conditions", "retired", "tasks",
+    "version", "revision", "identity", "checksum", "lastRun", "limits", "conditions", "retired", "tasks",
   ], true);
   if (raw.version !== 1) throw new RangeError("snapshot.version: expected 1");
   const revision = integer(raw.revision, "snapshot.revision");
   const identity = name(raw.identity, "snapshot.identity");
   const checksum = name(raw.checksum, "snapshot.checksum");
-  const { limits, conditions, maxParallel } = raw;
-  const config = options({ limits, conditions, maxParallel }, "snapshot");
+  const { limits, conditions } = raw;
+  const config = options({ limits, conditions }, "snapshot");
   const lastRun = integer(raw.lastRun, "snapshot.lastRun");
   const retired = names(raw.retired, "snapshot.retired");
   const retiredIds = new Set(retired);

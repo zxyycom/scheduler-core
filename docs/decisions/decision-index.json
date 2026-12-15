@@ -5,13 +5,15 @@
   "metadata": {},
   "sourceRevision": {
     "entries": {
-      "261214-defer-blocked-candidates": "sha256:6868f2a2f3274afd9e58c2bfa80fa4e1e0613cda6cf9d9c8a274662a75e8db05",
-      "261214-derive-ordered-ready-index": "sha256:9bb1e3923f18e6968c720175f98028bc8af87a92311297014d4112ae4ae367d0",
-      "261214-keep-scheduling-in-passive-state": "sha256:33a4bc92de8d863c0ba425d18bec79e5d80d66a149ef5094a163a0c4e9b3cd9e",
+      "261214-defer-blocked-candidates": "sha256:5670b3da465cf34499bb9edf83727af260a9422f7bbb76a81819f0d7cd2656f0",
+      "261214-derive-ordered-ready-index": "sha256:9ec0a05676bcbe7fb45098f375554f3a5fb97c05b0b29a469d4241b28a8eaf0a",
+      "261214-keep-scheduling-in-passive-state": "sha256:59359f657e097fffa81901858f1a1db0b45448b1918b5c6561352989fbfe3378",
       "261214-observe-host-workflows-on-demand": "sha256:2651dc013c34cfcc5d34ec099776983ed7bdc5a5645a7ce232a8e65d35eaa758",
       "261214-rebuild-for-dynamic-graphs": "sha256:e7e1452572722720b17f240b1334845c34a123ffd6358dbf1770f3bd983c005a",
-      "261214-return-state-deltas-to-host": "sha256:08605047b03ccff0aca6e66cb785ceb3c3cf833437ecbb43f00540255b97318b",
-      "261214-share-sparse-relation-index": "sha256:abf2fae6b1d148d2abbff68774306e7428414c4a9ff1580ba40fecab6aa55040"
+      "261214-return-state-deltas-to-host": "sha256:9a6a7ec09b5e48a81250e472ce6e84ef5ed142c1e9cd4b81e614bd041744b7da",
+      "261214-share-sparse-relation-index": "sha256:3a93437c079df04f5fcec7d6a43d12550942ca06c0c3ccbe7e4cce8efc5847cf",
+      "261215-adjust-running-usage": "sha256:f99e4b599c4681d770e3e02c13315501d615d12b52f0e10f2338cafab3038efd",
+      "261215-select-by-declared-constraints": "sha256:cdc8fd40c60212f12e95f759861645adc771e4c03dbe6f2cfd17d7b56b2a2f7c"
     },
     "metadata": "sha256:f072a7f67ac9bc191153034906027cabefa5e80bd40e104327b177a6bf9e0d0f"
   },
@@ -35,9 +37,9 @@
     },
     "261214-derive-ordered-ready-index": {
       "name": "derive-ordered-ready-index",
-      "sourcePath": "261214-derive-ordered-ready-index.md",
+      "sourcePath": "archive/261214-derive-ordered-ready-index.md",
       "title": "按前置进度维护有序就绪索引，动态约束在选择时判断",
-      "status": "active",
+      "status": "archived",
       "alignment": "aligned",
       "createdAt": "2026-12-14T06:44:02Z",
       "purpose": "让默认派发跳过还没等齐前置的任务，同时保持实时准入和稳定顺序。",
@@ -52,9 +54,9 @@
     },
     "261214-keep-scheduling-in-passive-state": {
       "name": "keep-scheduling-in-passive-state",
-      "sourcePath": "261214-keep-scheduling-in-passive-state.md",
+      "sourcePath": "archive/261214-keep-scheduling-in-passive-state.md",
       "title": "由被动的 State 统一准入与结算，宿主负责执行和持久化",
-      "status": "active",
+      "status": "archived",
       "alignment": "aligned",
       "createdAt": "2026-12-14T03:47:24Z",
       "purpose": "让一次性检查和常驻服务共享同一套调度事实，同时各自控制何时执行、保存和继续。",
@@ -134,6 +136,52 @@
         "scheduling"
       ],
       "relations": []
+    },
+    "261215-adjust-running-usage": {
+      "name": "adjust-running-usage",
+      "sourcePath": "261215-adjust-running-usage.md",
+      "title": "按声明调整运行中任务的具名额度",
+      "status": "active",
+      "alignment": "aligned",
+      "createdAt": "2026-12-15T07:00:40Z",
+      "purpose": "让同一次执行分时归还和转交额度，仍能按原身份恢复与结算。",
+      "background": "一次选择需要同时取得各项额度，拆票后第二次选择可能失败；按任务数限流又会挡住没有相关占用的任务。",
+      "decision": "宿主串行驱动 State，运行项只按当前声明计量；整批按净增加准入，结算归还剩余。",
+      "tags": [
+        "admission",
+        "scheduling",
+        "state"
+      ],
+      "relations": [
+        {
+          "type": "修订",
+          "target": "261214-keep-scheduling-in-passive-state",
+          "summary": "保留被动调度，允许同一票据分时调整占用"
+        }
+      ]
+    },
+    "261215-select-by-declared-constraints": {
+      "name": "select-by-declared-constraints",
+      "sourcePath": "261215-select-by-declared-constraints.md",
+      "title": "就绪排序与准入仅依据任务声明的约束",
+      "status": "active",
+      "alignment": "aligned",
+      "createdAt": "2026-12-15T07:00:42Z",
+      "purpose": "按稳定顺序选择实际可派发的任务，让无关工作在某项额度满载时继续。",
+      "background": "任务数不能反映各项占用；以全局在途数提前空选会错过已就绪且无需这些额度的任务。",
+      "decision": "从前置进度派生有序就绪索引，按实际开关、互斥和具名额度检查准入。",
+      "tags": [
+        "admission",
+        "indexing",
+        "scheduling"
+      ],
+      "relations": [
+        {
+          "type": "修订",
+          "target": "261214-derive-ordered-ready-index",
+          "summary": "保留有序索引，移除按运行总数提前空选的分支"
+        }
+      ]
     }
   }
 }

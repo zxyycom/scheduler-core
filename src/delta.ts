@@ -1,13 +1,14 @@
 import { hash } from "node:crypto";
 import {
-  definition, flag, integer, items, name, names, readRun, readTask, record,
-  type Definition, type Snapshot, type SnapshotData, type Task,
+  definition, flag, integer, items, name, names, readRun, readTask, readUses, record,
+  type Definition, type Snapshot, type SnapshotData, type Task, type Uses,
 } from "./model.ts";
 
 export type Configuration =
   | { kind: "condition"; name: string; enabled: boolean }
-  | { kind: "limit"; name: string; limit: number }
-  | { kind: "maxParallel"; limit: number | null };
+  | { kind: "limit"; name: string; limit: number };
+
+export type UsageUpdate = Readonly<{ id: string; run: string; uses: Uses }>;
 
 export type Change = Readonly<
   | Configuration
@@ -16,6 +17,7 @@ export type Change = Readonly<
   | { kind: "retired" | "paused" | "pending"; ids: readonly string[] }
   | { kind: "stopped"; ids: readonly string[]; blocked: readonly string[] }
   | { kind: "running"; id: string; run: string }
+  | { kind: "usage"; update: readonly UsageUpdate[] }
   | { kind: "succeeded" | "failed"; id: string; blocked: readonly string[] }
 >;
 
@@ -44,7 +46,7 @@ function digest(value: unknown): string {
 // Only checkpoints bind a complete image. Each subsequent link hashes the
 // normalized changed fields, never the unchanged graph or retired history.
 export function checksum(data: SnapshotData, revision: number, identity: string): string {
-  return digest([revision, identity, data.lastRun, data.maxParallel, data.limits,
+  return digest([revision, identity, data.lastRun, data.limits,
     data.conditions, data.retired, data.tasks]);
 }
 
@@ -71,9 +73,6 @@ function readChange(value: unknown, path: string): Change {
     case "limit":
       fields("name", "limit");
       return { kind, name: name(raw.name, `${path}.name`), limit: integer(raw.limit, `${path}.limit`) };
-    case "maxParallel":
-      fields("limit");
-      return { kind, limit: raw.limit === null ? null : integer(raw.limit, `${path}.limit`) };
     case "graph":
       fields("add", "update", "remove", "blocked");
       return {
@@ -91,6 +90,18 @@ function readChange(value: unknown, path: string): Change {
     case "running":
       fields("id", "run");
       return { kind, id: name(raw.id, `${path}.id`), run: readRun(raw.run, `${path}.run`) };
+    case "usage":
+      fields("update");
+      return {
+        kind,
+        update: items(raw.update, `${path}.update`).map((item, i) => {
+          const key = `${path}.update[${i}]`;
+          const row = record(item, key, ["id", "run", "uses"], true);
+          return {
+            id: name(row.id, `${key}.id`), run: readRun(row.run, `${key}.run`), uses: readUses(row.uses, `${key}.uses`),
+          };
+        }),
+      };
     case "succeeded": case "failed":
       fields("id", "blocked");
       return { kind, id: name(raw.id, `${path}.id`), blocked: names(raw.blocked, `${path}.blocked`) };
