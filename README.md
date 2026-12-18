@@ -30,7 +30,43 @@ console.log(state.eligible()); // ['publish']，等待宿主再次选择
 | 声明任务、调整前置或暂停一批任务 | [编辑任务图](docs/resources/state.md#编辑任务图) · [控制与清理](docs/resources/state.md#控制与清理) |
 | 定位受阻原因、限制并发或调整在途额度 | [查询与诊断](docs/resources/state.md#查询与诊断) · [准入与结算](docs/resources/state.md#准入与结算) · [运行中调整占用](docs/resources/state.md#运行中调整占用) |
 | 预演操作、保存变化或恢复在途任务 | [单操作预演](docs/resources/state.md#单操作预演) · [操作结果与状态增量](docs/resources/state.md#操作结果与状态增量) · [快照与分支](docs/resources/state.md#快照与分支) |
+| 从时间、数值越界或命名事件产生新一轮工作 | [可选触发器](#可选触发器) · [时序工作流](workflows/README.md#触发与唤醒) |
 | 对照脚本观察候选、占用和回执 | [手动工作流](workflows/README.md) |
+
+## 可选触发器
+
+[Triggers](src/triggers.ts) 只判断何时产生工作，不改变 `State`、不派发、不自动计时。宿主串行调用，按 `(rule, object)` 分开记进度。把绑定及规则修订纳入稳定的 `rule` 名；同一规则的不同对象各声明一项。
+
+```ts
+import { Triggers } from './src/triggers.ts';
+
+// 用从 0 开始的模拟时钟，不启动后台计时器。
+const key = { rule: 'balance-v1', object: 'A' };
+const t = new Triggers([
+  { ...key, kind: 'threshold', below: 20, reset: 30 },
+  { rule: 'poll-v1', object: 'A', kind: 'time', at: 300_000, everyMs: 300_000 },
+]);
+console.log(t.observe({ ...key, at: 0, version: 1, value: 19 })); // 首次提醒
+const restored = Triggers.restore(JSON.parse(JSON.stringify(t.snapshot())));
+console.log(restored.tick(960_000)); // 第 16 分钟只补第 15 分钟
+console.log(restored.next()); // 1_200_000，第 20 分钟
+```
+
+`at`、`now` 和 `next()` 用同一时钟的绝对毫秒，`everyMs`、`debounceMs` 是毫秒时长。时间和输入版本均为非负安全整数。`plan` 和 `observe` 的 `version` 按规则和对象递增，重复或更旧的版本无效。`observe` 的 `preview: true` 不改变任何进度。
+
+| 规则 | 输入与行为 |
+| --- | --- |
+| `time` | `at` 指定单次时刻，正整数 `everyMs` 使其按原节奏重复。`tick` 只补最新到期轮次。策略用 `plan({ rule, object, version, at })` 替换该对象的下一时刻，`at: null` 停检。接受计划返回 `true`，忽略旧版本返回 `false`。 |
+| `threshold` | 在有效提交处捕获有限数值 `value`，调用示例中的 `observe`。首次低于 `below` 提醒，达到 `reset` 才能再次提醒（`reset >= below`）。不要到异步派发时才回读数值。 |
+| `event` | 每个新版本都是一次事件，调用 `observe` 时省略 `value`。若事件表示状态变化，宿主先排除同值写入。`debounceMs` 省略或为 0 时立即触发；正数表示最后一次事件后的静默期。若定时器迟到，`observe` 会返回已到期记录并开启下一窗口。 |
+
+### 宿主如何接续
+
+- **保存与派发**：`tick(now)` 和 `observe(...)` 返回记录数组。每条记录的 `at` 是应触发时刻，`occurrence` 是该规则和对象的发生序号，从 1 起。宿主把对应工作和 `snapshot()` 一起保存，成功后再派发。空数组也可能伴随版本推进或下次唤醒变化。
+- **暂停与恢复**：`setPaused(rule, true, object?)` 暂停指定对象，省略对象暂停整条规则。暂停仍接收新计划和观测，不输出记录。传 `false` 恢复后用 `tick` 检查保留的到期时刻；暂停期的即时事件、阈值提醒不重发。
+- **后台唤醒**：`next()` 返回未暂停对象中最早的到期时刻，没有则返回 `null`。从同一模块导入 `TriggerDriver`，用 `new TriggerDriver(now => { /* 串行处理 t.tick(now) */ })`。驱动只唤醒一次；初建、还原和每次变更（包括 `tick`）后调用 `driver.arm(t.next())` 替换上次唤醒。`arm(null)` 撤销，`close()` 永久关闭。
+
+默认驱动使用 Unix 毫秒。要用示例中的模拟时间，需传入第二参数 [TriggerClock](src/triggers.ts)，提供 `now()` 和返回撤销函数的单次 `schedule(at, wake)`。
 
 ## 设计与来源
 
