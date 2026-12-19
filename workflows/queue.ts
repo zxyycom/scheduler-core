@@ -1,0 +1,299 @@
+import assert from "node:assert/strict";
+import { State, type Ticket, type Uses } from "../src/state.ts";
+import { checkpoint, deltaFor } from "../src/delta.ts";
+
+function start(state: State, id: string, uses: Uses = {}, priority = 0) {
+  state.add({ id, uses, priority });
+  const ticket = state.select().result;
+  assert(ticket && ticket.id === id);
+  return ticket;
+}
+
+// A caller using only legacy entry points cannot steal a ready replacement.
+// Other pools, reductions and genuinely spare units remain immediately usable.
+{
+  const s = new State({ limits: { gpu: 2, cpu: 1 } });
+  const a = start(s, "a", {}, 5);
+  const b = start(s, "b");
+  s.queueUsage(a, { gpu: 1 }, "A");
+  assert.equal(s.select().result, null);
+  assert.equal(s.setUsage(b, { gpu: 2 }, { preview: true }), null);
+  assert(s.setUsage(b, { gpu: 1, cpu: 1 }).result.ok);
+  const denied = s.setUsage([{ ticket: b, uses: { gpu: 2 } }]);
+  assert(!denied.result.ok && denied.result.reasons[0].queued === 1);
+  assert.equal(denied.delta, null);
+  assert.deepEqual(s.get("b")!.task.uses, { gpu: 1, cpu: 1 });
+  const before = s.admissionChecks;
+  for (let i = 0; i < 64; i++) assert(!s.setUsage(b, { gpu: 2 }).result.ok);
+  assert.equal(s.admissionChecks, before);
+  assert(s.setUsage(b, {}).result.ok);
+  assert(s.setUsage(b, { cpu: 1 }).result.ok);
+  assert.equal(s.admit().result?.id, "a");
+}
+
+// Lowering a limit retires affected initial and dynamic requests together,
+// propagates failure only through dependencies, and does not revive on growth.
+{
+  const s = new State({ limits: { gpu: 1 } });
+  const ticket = start(s, "running");
+  s.edit({ add: [
+    { id: "initial", uses: { gpu: 1 } }, { id: "paused", uses: { gpu: 1 } },
+    { id: "dependent", dependsOn: ["initial"] }, { id: "observer", observes: ["initial"] },
+  ] });
+  s.pause(["paused"]);
+  s.queueUsage(ticket, { gpu: 1 }, "dynamic");
+  const base = s.snapshot();
+  const preview = s.setLimit("gpu", 0, { preview: true });
+  assert(preview?.change.kind === "limit");
+  assert.deepEqual(preview.change.initialExceeded, ["initial", "paused"]);
+  assert.equal(s.get("initial")!.status, "pending");
+  const cut = s.apply(preview);
+  const copy = State.restore(base, [cut.delta]);
+  assert.deepEqual(copy.snapshot(), s.snapshot());
+  assert.equal(copy.queuedUsage("dynamic")?.status, "exceeded");
+  assert.deepEqual(copy.query({ status: "stopped" }), ["initial", "paused"]);
+  assert.equal(copy.get("dependent")!.status, "blocked");
+  copy.setLimit("gpu", 1);
+  assert.equal(copy.admit().result?.id, "observer");
+  assert.equal(copy.admit().result, null);
+}
+
+// Legacy select can still wait for expansion. A unified caller can instead
+// expire over-limit declarations, while JR owns migration in host mode.
+{
+  const s = new State({ limits: { gpu: 0 } });
+  const job = { id: "legacy", uses: { gpu: 1 } };
+  s.add(job);
+  const old = s.snapshot();
+  assert.equal(s.admit().delta?.change.kind, "initialExceeded");
+  s.setLimit("gpu", 1);
+  assert.equal(s.admit().result, null);
+  const strict = new State({ limits: { gpu: 0 } }, "strict");
+  assert.throws(() => strict.add(job), /exceeded/);
+  strict.setLimit("gpu", 1);
+  strict.add(job);
+  const beforeCut = strict.snapshot();
+  const cut = strict.setLimit("gpu", 0);
+  assert.equal(State.restore(beforeCut, [cut.delta]).get("legacy")!.status, "stopped");
+  const legacy = State.restore(old);
+  legacy.setLimit("gpu", 1);
+  assert.equal(State.restore(legacy.snapshot()).admit().delta?.change.kind, "initialExceeded");
+  assert.equal(legacy.select().result?.id, "legacy");
+  const host = State.restore(old, [], "host");
+  assert.equal(host.admit({ preview: true }), null);
+  host.setLimit("gpu", 1);
+  assert.equal(host.admit({ preview: true })?.change.kind, "running");
+  const ticket = host.admit().result!;
+  host.queueUsage(ticket, {}, "release");
+  host.add({ ...job, id: "waiting" });
+  host.setLimit("gpu", 0);
+  assert.equal(host.get("waiting")!.status, "pending");
+  assert.equal(host.admit({ preview: true })?.change.kind, "granted");
+}
+
+// Matching hashes alone cannot prove that a selection was permitted or that
+// a recorded grant actually replaced the holdings.
+{
+  const s = new State({ limits: { gpu: 1 } });
+  const a = start(s, "a", {}, 2);
+  const b = start(s, "b");
+  const uses = { gpu: 1 };
+  s.queueUsage(a, uses, "A");
+  const forged = s.snapshot();
+  const row = forged.queue!.requests[0];
+  row.request = { ...row.request, status: "granted" };
+  assert.throws(() => State.restore(checkpoint(forged, forged.revision, forged.identity)), /Invalid usage request/);
+  s.queueUsage(b, uses, "B");
+  const base = s.snapshot();
+  const skip = deltaFor(base.revision, base.identity, { kind: "granted", requestId: "B", ...b, uses }, false);
+  assert.throws(() => State.restore(base, [skip]), /first eligible/);
+  const grant = s.admit();
+  const badUsage = s.snapshot();
+  badUsage.tasks[0].task = { ...badUsage.tasks[0].task, uses: {} };
+  assert.throws(() => State.restore(checkpoint(badUsage, badUsage.revision, badUsage.identity)), /ticket usage/);
+  const returned = s.setUsage(a, {});
+  const cancelled = s.recordCancellation(a, { gpu: 2 }, "early");
+  assert.equal(cancelled.result.status, "cancelled");
+  const replay = State.restore(base, [grant.delta, returned.delta, cancelled.delta]);
+  assert.deepEqual(replay.snapshot(), s.snapshot());
+  const copy = State.restore(replay.snapshot());
+  assert.equal(copy.cancelUsage("A").result?.status, "granted");
+  assert.equal(copy.cancelUsage("early").result?.status, "cancelled");
+  assert.equal(copy.usage().quotas.gpu.used, 0);
+}
+
+// Initial and replacement requests compete in registration order, not the
+// order in which the owner tickets were originally issued.
+{
+  const s = new State({ limits: { gpu: 1, cpu: 1 } });
+  const a = start(s, "a", { cpu: 1 });
+  const b = start(s, "b");
+  const fast = start(s, "fast", {}, 2);
+  const uses = { gpu: 1 };
+  s.add({ id: "first", uses });
+  s.queueUsage(b, uses, "B");
+  s.queueUsage(a, uses, "A");
+  s.add({ id: "last", uses });
+  s.queueUsage(fast, uses, "F");
+  s.pauseUsage("B");
+  const snapshot = s.snapshot();
+  const restored = State.restore(JSON.parse(JSON.stringify(snapshot)));
+  for (const state of [restored, s.fork()]) {
+    state.resumeUsage("B");
+    assert.deepEqual(state.eligible(), []);
+    assert.equal(state.select().result, null); // legacy selection cannot jump the dynamic head
+    for (const id of ["fast", "first", "b", "a", "last"]) {
+      const head = state.admit({ preview: true });
+      assert(head && (head.change.kind === "running" || head.change.kind === "granted"));
+      assert.equal(head.change.id, id);
+      assert.equal(state.usage().quotas.gpu.used, 0);
+      assert.equal(state.usage().quotas.cpu.used, id === "last" ? 0 : 1);
+      const grant = state.apply(head).result;
+      assert(grant);
+      if ("requestId" in grant) {
+        assert.equal(grant.status, "granted");
+        assert.deepEqual(state.cancelUsage(grant.requestId), { result: grant, delta: null });
+      }
+      assert.deepEqual(state.get(id)!.task.uses, uses);
+      assert.equal(state.admit().result, null);
+      assert.equal(state.settle(state.ticket(id, grant.run)!).result, true);
+    }
+    assert.equal(state.pendingUsageCount, 0);
+  }
+  assert.equal(s.pendingUsage("b")?.status, "paused");
+}
+
+// Pausing survives both expansion and recovery. Even a no-op replacement
+// must produce a durable grant, not a second chance to spend the request.
+{
+  const s = new State({ limits: { gpu: 1 } });
+  const a = start(s, "a", { gpu: 1 });
+  s.queueUsage(a, { gpu: 1 }, "same");
+  s.pauseUsage("same");
+  s.setLimit("gpu", 2);
+  const paused = State.restore(s.snapshot());
+  assert.equal(paused.admit().result, null);
+  paused.resumeUsage("same");
+  assert.equal(paused.admit().delta?.change.kind, "granted");
+  assert.equal(paused.usage().quotas.gpu.used, 1);
+  assert.equal(paused.admit().result, null);
+  assert.equal(State.restore(paused.snapshot()).cancelUsage("same").result?.status, "granted");
+}
+
+// An affordable partial balance is not reserved for a large request. The
+// host drains admissions first as soon as the full amount becomes available.
+{
+  const s = new State({ limits: { gpu: 2 } });
+  const holder = start(s, "holder", { gpu: 1 });
+  const large = start(s, "large");
+  const spare = start(s, "spare");
+  s.queueUsage(large, { gpu: 2 }, "large");
+  assert.equal(s.admit().result, null);
+  assert(s.setUsage(spare, { gpu: 1 }).result.ok);
+  s.settle(holder);
+  assert.equal(s.admit().result, null);
+  s.setUsage(spare, {});
+  assert.equal(s.admit().result?.id, "large");
+  assert.equal(s.setUsage(spare, { gpu: 1 }).result.ok, false);
+}
+
+// Cancellation wins against an uncommitted grant. A stale timer/event for
+// that request cannot cancel its successor or stop the running business.
+{
+  const s = new State({ limits: { gpu: 3, local: 1 } });
+  const a = start(s, "a", { gpu: 1 });
+  const b = start(s, "b", { gpu: 1 });
+  assert.throws(() => s.queueUsage({ ...a }, {}, "bad"), /original running ticket/);
+  assert.throws(() => s.queueUsage(a, { missing: 1 }, "bad"), /Unknown quota/);
+  assert.equal(s.queueUsage(a, { local: 2 }, "bad").result.status, "exceeded");
+  assert.equal(s.queuedUsage("bad"), null);
+  const base = s.snapshot();
+  const queue = s.queueUsage(a, { local: 1 }, "first");
+  assert.throws(() => s.queueUsage(a, {}, "other"), /Already waiting/);
+  assert.throws(() => s.setUsage(a, {}), /Cancel/);
+  const stale = s.admit({ preview: true })!;
+  const cancel = s.cancelUsage("first");
+  assert.throws(() => s.apply(stale), /unused preview/);
+  const next = s.queueUsage(a, { gpu: 3 }, "next");
+  assert.equal(s.cancelUsage("first").result?.status, "cancelled");
+  assert.equal(s.admit().result, null);
+  const pause = s.pauseUsage("next");
+  const other = s.queueUsage(b, { local: 1, gpu: 1 }, "other");
+  assert.deepEqual(s.pendingUsageIds("gpu"), ["a"]);
+  const cut = s.setLimit("gpu", 2);
+  assert(cut.delta?.change.kind === "limit");
+  assert.deepEqual(cut.delta.change.exceeded, ["next"]); // target 3, not the difference 2
+  assert.equal(s.resumeUsage("next").result?.status, "exceeded");
+  const zero = s.setLimit("gpu", 0);
+  const grant = s.admit();
+  assert.equal(grant.result?.id, "b");
+  assert.deepEqual(s.get("a")!.task.uses, { gpu: 1 });
+  assert.equal(s.usage().quotas.gpu.used, 2);
+  const deltas = [queue, cancel, next, pause, other, cut, zero, grant].map(x => x.delta);
+  const replay = State.restore(base, JSON.parse(JSON.stringify(deltas)));
+  assert.deepEqual(replay.snapshot(), s.snapshot());
+  const ticket = replay.ticket(a.id, a.run)!;
+  replay.setLimit("gpu", 4);
+  assert.equal(replay.admit().result, null);
+  replay.queueUsage(ticket, { gpu: 2 }, "closing");
+  replay.settle(ticket);
+  assert.equal(replay.cancelUsage("closing").result?.status, "cancelled");
+  replay.cleanup(["a"]);
+  assert.equal(replay.queuedUsage("closing"), null);
+  const cleaned = State.restore(replay.snapshot());
+  assert.throws(() => cleaned.queueUsage(cleaned.ticket(b.id, b.run)!, {}, "closing"), /Duplicate/);
+}
+
+// Model the same release schedule with notify-all retries and one explicit
+// registration per ticket. The initial holder blocks every first attempt.
+function compete(size: number, queued: boolean) {
+  const s = new State({ limits: { gpu: 1 } });
+  const gpu = { gpu: 1 };
+  let holder = start(s, "holder", gpu);
+  const tickets: Ticket[] = Array.from({ length: size }, (_, i) => start(s, String(i)));
+  const before = s.admissionChecks;
+  let attempts = 0;
+  const winners: string[] = [];
+  if (queued) {
+    for (const ticket of tickets) {
+      attempts++;
+      s.queueUsage(ticket, gpu, ticket.id);
+    }
+    assert.equal(s.admit().result, null);
+  } else {
+    for (const ticket of tickets) {
+      attempts++;
+      assert.equal(s.setUsage(ticket, gpu).result.ok, false);
+    }
+  }
+  for (let i = 0; i < size; i++) {
+    s.settle(holder);
+    if (queued) {
+      const next = s.admit().result!;
+      winners.push(next.id);
+      holder = s.ticket(next.id, next.run)!;
+      assert.equal(s.admit().result, null);
+    } else {
+      for (let j = i; j < size; j++) {
+        const ticket = tickets[j];
+        attempts++;
+        if (!s.setUsage(ticket, gpu).result.ok) continue;
+        holder = ticket;
+        winners.push(ticket.id);
+      }
+    }
+    assert.equal(s.usage().quotas.gpu.used, 1);
+  }
+  s.settle(holder);
+  assert.equal(s.usage().quotas.gpu.used, 0);
+  assert.deepEqual(winners, tickets.map(t => t.id));
+  return { attempts, retries: attempts - size, checks: s.admissionChecks - before, grants: winners.length };
+}
+
+for (const size of [32, 128, 256]) {
+  const retry = compete(size, false);
+  const queued = compete(size, true);
+  assert.equal(queued.attempts, size);
+  assert(queued.checks <= 4 * size, "one release must not re-probe every waiter");
+  console.log({ size, retry, queued });
+}

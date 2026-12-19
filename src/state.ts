@@ -1,22 +1,24 @@
 import {
   changedFields, definition, flag, integer, items, name, names, options, readEdit, readSnapshot, readUses, record,
   relations, sameUses, statusOf, unsuccessful, validateEdges, waiting,
-  type Definition, type Edit, type Entry, type Query, type QuotaReason, type Reason, type Relation,
+  type Definition, type Edit, type Entry, type InitialCapacity, type Query, type QueuedUsage, type QuotaReason, type Reason, type Relation,
   type Snapshot, type SnapshotData, type StateOptions, type Status, type Task, type Uses,
 } from "./model.ts";
 import {
   checkpoint, checksum, deltaFor, readDelta,
-  type Change, type Commit, type Configuration, type Delta, type Mutation, type Preview, type UsageUpdate,
+  type Change, type Commit, type Configuration, type Delta, type Mutation, type Preview, type UsageControl, type UsageUpdate,
 } from "./delta.ts";
-import { rank, Ready, type Blocker } from "./ready.ts";
+import { rank, Ready, type Blocker, type Candidate } from "./ready.ts";
+import { UsageQueue } from "./queue.ts";
 
-export type { Edit, Entry, Query, Reason, Snapshot, StateOptions, Status, Task, Uses } from "./model.ts";
+export type { Edit, Entry, InitialCapacity, Query, QueuedUsage, Reason, Snapshot, StateOptions, Status, Task, Uses } from "./model.ts";
 export type { Change, Commit, Delta, Mutation, Preview } from "./delta.ts";
+export type { UsageStall } from "./queue.ts";
 
 export type Policy = (eligible: readonly string[]) => string | null;
 export type Ticket = Readonly<{ id: string; run: string }>;
 export type UsageRequest = Readonly<{ ticket: Ticket; uses: Uses }>;
-type Shortage = QuotaReason<number | string>;
+type Shortage = QuotaReason<number | string> & { queued?: number };
 export type UsageResult = { ok: true } | { ok: false; reasons: Shortage[] };
 
 type Pool = { limit: number; used: number };
@@ -54,13 +56,24 @@ export class State {
   #reverse = new Map<Relation, Map<string, Bucket>>();
   #running = new Map<string, Ticket>();
   #ready = new Ready(id => this.#entry(id));
+  #queue = new UsageQueue(this.#ready, this.#tasks, this.#pools);
+  #initial: InitialCapacity;
+  #overCapacity = new Set<string>();
+  #claims = new Map<string, number>();
+  #admissionChecks = 0;
   #run = 0;
   #revision = 0;
   #identity: string;
   #previews: WeakMap<Delta, Pending<unknown>> | undefined;
   #writing = false;
 
-  constructor(input?: StateOptions) {
+  // "host" delegates initial failures (including grandfathered tasks) to
+  // the adapter. "auto" preserves select-only graphs until their first queue.
+  constructor(input?: StateOptions, initial: InitialCapacity = "auto") {
+    if (initial !== "auto" && initial !== "strict" && initial !== "host") {
+      throw new TypeError("Expected initial capacity mode auto, strict or host");
+    }
+    this.#initial = initial;
     const config = options(input === undefined ? {} : input);
     this.#configure(config);
     this.#identity = checksum({ ...config, lastRun: 0, retired: [], tasks: [] }, 0, "");
@@ -68,6 +81,16 @@ export class State {
   }
 
   get revision() { return this.#revision; }
+  get admissionChecks() { return this.#admissionChecks; }
+  get pendingUsageCount() { return this.#queue.size; }
+
+  #strict() {
+    return this.#initial === "strict" || (this.#initial === "auto" && this.#queue.used);
+  }
+
+  #overLimit(task: Definition) {
+    return Object.keys(task.uses).find(key => task.uses[key]! > this.#pools.get(key)!.limit);
+  }
 
   #configure({ limits, conditions }: Required<StateOptions>) {
     for (const [key, enabled] of Object.entries(conditions)) this.#conditions.set(key, enabled);
@@ -108,6 +131,7 @@ export class State {
       throw new Error(`${expected.path}: inconsistent state transition`);
     }
     const result = plan.publish();
+    this.#claims.clear();
     this.#revision = delta.revision;
     this.#identity = delta.identity!;
     this.#previews = undefined;
@@ -136,13 +160,31 @@ export class State {
           },
         };
       case "limit": {
-        const pool = this.#pools.get(change.name);
-        if (pool?.limit === change.limit) return unchanged;
+        const { name, limit } = change;
+        const pool = this.#pools.get(name);
+        if (pool?.limit === limit) return unchanged;
+        const cut = pool && limit < pool.limit;
+        const exceeded = cut ? this.#queue.exceeding(name, limit) : [];
+        const initial: string[] = [];
+        if (cut && this.#initial !== "host") {
+          for (const [id, amount] of this.#reverse.get("uses")!.get(name) ?? []) {
+            if (amount > limit && waiting(this.#entry(id).status)) initial.push(id);
+          }
+        }
+        const stop = initial.length && this.#strict() ? this.#stop(initial.sort(this.#byOrder)) : undefined;
+        const stopped = stop?.change?.kind === "stopped" ? stop.change : undefined;
         return {
-          change,
+          change: {
+            kind: "limit", name, limit,
+            ...(exceeded.length ? { exceeded: Object.freeze(exceeded) } : {}),
+            ...(stopped && { initialExceeded: stopped.ids, blocked: stopped.blocked }),
+          },
           publish: () => {
-            this.#pools.set(change.name, { limit: change.limit, used: pool?.used ?? 0 });
-            if (pool && change.limit > pool.limit) this.#ready.notify("quota", change.name);
+            this.#pools.set(name, { limit, used: pool?.used ?? 0 });
+            for (const requestId of exceeded) this.#queue.transition(requestId, "exceeded", this.#revision + 1);
+            if (stop?.change) stop.publish();
+            else for (const id of initial) this.#overCapacity.add(id);
+            if (pool && limit > pool.limit) this.#ready.notify("quota", name);
           },
         };
       }
@@ -167,8 +209,11 @@ export class State {
     return entry;
   }
 
+  #byOrder = (a: string, b: string) => this.#entry(a).order - this.#entry(b).order;
+
   #status(entry: Entry, status: Status) {
     const { id } = entry.task;
+    if (!waiting(status)) this.#overCapacity.delete(id);
     this.#byStatus.get(entry.status)?.delete(id);
     let members = this.#byStatus.get(status);
     if (!members) this.#byStatus.set(status, members = new Set());
@@ -221,6 +266,8 @@ export class State {
     for (const id of ids) {
       const entry = this.#entry(id);
       this.#ready.remove(id);
+      this.#queue.drop(id);
+      this.#overCapacity.delete(id);
       this.#index(id, entry.task);
       this.#byStatus.get(entry.status)!.delete(id);
       this.#tasks.delete(id);
@@ -261,8 +308,15 @@ export class State {
     if (!changes.size && !removed.size) {
       return { change: null, result: { changed: [...changed], removed: [], blocked: [] } };
     }
+    const overCapacity = new Set<string>();
     for (const task of changes.values()) {
-      if (task.uses !== this.#tasks.get(task.id)?.task.uses) this.#checkQuotas(task);
+      if (task.uses === this.#tasks.get(task.id)?.task.uses) continue;
+      this.#checkQuotas(task);
+      if (this.#initial === "host") continue;
+      const name = this.#overLimit(task);
+      if (name === undefined) continue;
+      if (this.#strict()) throw new RangeError(`Initial quota ${name} exceeded on ${task.id}`);
+      overCapacity.add(task.id);
     }
     this.#checkReferences(removed, changes);
     validateEdges(changes, this.#tasks, removed);
@@ -305,6 +359,8 @@ export class State {
         this.#drop(removed);
         for (const [id, task] of changes) {
           const previous = this.#tasks.get(id);
+          if (overCapacity.has(id)) this.#overCapacity.add(id);
+          else if (task.uses !== previous?.task.uses) this.#overCapacity.delete(id);
           this.#index(id, previous?.task, task);
           if (previous) {
             // Keep the old heap key stable until this candidate leaves its slot.
@@ -514,7 +570,7 @@ export class State {
     return limit - used;
   }
 
-  #blocker({ task }: Entry): Blocker | null {
+  #blocker({ task }: Candidate): Blocker | null {
     for (const name of task.requires) if (!this.#conditions.get(name)) return { kind: "condition", name };
     for (const name of task.mutex) if (this.#locks.has(name)) return { kind: "mutex", name };
     for (const [name, amount] of Object.entries(task.uses)) {
@@ -524,23 +580,63 @@ export class State {
   }
 
   #eligible(): string[] {
-    const candidates: Entry[] = [];
+    const candidates: Candidate[] = [];
     for (const entry of this.#ready.entries()) {
       if (!this.#blocker(entry)) candidates.push(entry);
     }
-    return candidates.sort(rank).map(entry => entry.task.id);
+    // A legacy policy may choose between initial tasks, but cannot bypass
+    // a higher ranked replacement or accidentally start its ticket twice.
+    const ids: string[] = [];
+    for (const entry of candidates.sort(rank)) {
+      if (entry.queuedAt !== undefined) break;
+      ids.push(entry.task.id);
+    }
+    return ids;
   }
 
   eligible(): string[] {
     return this.#eligible();
   }
 
+  #first() {
+    return this.#ready.first(entry => {
+      this.#admissionChecks++;
+      return this.#blocker(entry);
+    }, name => this.#quotaBalance(name));
+  }
+
+  // Legacy graphs may have declarations above the current limit. select()
+  // keeps their old wait-for-expansion behavior; unified admission ends them.
+  #expireInitial(): Plan<null> {
+    const stop = this.#stop([...this.#overCapacity].sort(this.#byOrder));
+    if (!stop.change || stop.change.kind !== "stopped") return { change: null, result: null };
+    return {
+      change: { ...stop.change, kind: "initialExceeded" },
+      publish: () => { stop.publish(); return null; },
+    };
+  }
+
+  // Unlike select(), this may grant a running ticket's queued replacement.
+  // Both paths stop at the very same candidate.
+  admit<P extends Mode = undefined>(mode?: P) {
+    return this.#mutate(mode, (): Plan<Ticket | QueuedUsage | null> => {
+      if (this.#overCapacity.size) return this.#expireInitial();
+      const first = this.#first();
+      if (!first) return { change: null, result: null };
+      const { id } = first.task;
+      if (first.queuedAt !== undefined) return this.#grant(this.#queue.pending(id)!);
+      return this.#start(this.#entry(id), `${this.#run + 1}:${crypto.randomUUID()}`);
+    });
+  }
+
   select<P extends Mode = undefined>(policy?: Policy, mode?: P) {
     return this.#mutate(mode, (): Plan<Ticket | null> => {
       const empty = { change: null, result: null };
-      let selected: Entry | undefined;
+      let selected: Entry;
       if (policy === undefined) {
-        selected = this.#ready.first(entry => this.#blocker(entry), name => this.#quotaBalance(name));
+        const first = this.#first();
+        if (!first || first.queuedAt !== undefined) return empty;
+        selected = this.#entry(first.task.id);
       } else {
         const candidates = this.#eligible();
         if (!candidates.length) return empty;
@@ -549,7 +645,6 @@ export class State {
         if (!candidates.includes(id)) throw new RangeError("Policy must return an eligible ID or null");
         selected = this.#entry(id);
       }
-      if (!selected) return empty;
       return this.#start(selected, `${this.#run + 1}:${crypto.randomUUID()}`);
     });
   }
@@ -588,6 +683,127 @@ export class State {
     return ticket && ticket.run === run ? ticket : null;
   }
 
+  queuedUsage(requestId: string) { return this.#queue.get(requestId); }
+  queuedUsages() { return this.#queue.all(); }
+  pendingUsage(id: string) { return this.#queue.pending(id); }
+  pendingUsageIds(name: string) { return Array.from(this.#queue.increasing(name)); }
+
+  // Resource stalls are diagnostics, not instructions to cancel old requests.
+  stalledUsages() { return this.#queue.stalled(); }
+
+  setResident<P extends Mode = undefined>(ticket: Ticket, resident: boolean, mode?: P) {
+    return this.#mutate(mode, () => {
+      const { id, run } = this.#original(ticket, "setResident");
+      return this.#resident(id, run, flag(resident, "setResident.resident"));
+    });
+  }
+
+  #resident(id: string, run: string, resident: boolean): Plan<void> {
+    if (!this.ticket(id, run)) throw new Error(`Invalid resident execution for ${id}`);
+    if (this.#queue.residents.has(id) === resident) return { change: null, result: undefined };
+    if (this.#queue.pending(id)) throw new Error(`Cancel the pending usage request on ${id} first`);
+    return {
+      change: { kind: "resident", id, run, resident },
+      publish: () => {
+        if (resident) this.#queue.residents.add(id);
+        else this.#queue.residents.delete(id);
+      },
+    };
+  }
+
+  queueUsage<P extends Mode = undefined>(ticket: Ticket, uses: Uses, requestId: string, mode?: P) {
+    return this.#mutate(mode, () => this.#enqueue(
+      name(requestId, "queueUsage.requestId"), this.#usageUpdate(ticket, uses, "queueUsage"),
+    ));
+  }
+
+  recordCancellation<P extends Mode = undefined>(ticket: Ticket, uses: Uses, requestId: string, mode?: P) {
+    return this.#mutate(mode, () => this.#enqueue(
+      name(requestId, "recordCancellation.requestId"), this.#usageUpdate(ticket, uses, "recordCancellation"), true,
+    ));
+  }
+
+  #enqueue(requestId: string, { id, run, uses }: UsageUpdate, cancelled = false): Plan<QueuedUsage> {
+    if (!this.ticket(id, run)) throw new Error(`Invalid queued execution for ${id}`);
+    this.#checkQuotas({ id, uses }, "queueUsage");
+    const status = this.#queue.check(requestId, id, uses, cancelled);
+    const request = Object.freeze({ requestId, id, run, uses, status });
+    if (status === "deadlock" || status === "exceeded") return { change: null, result: request };
+    const order = this.#tasks.size + this.#retired.size;
+    const queuedAt = this.#revision + 1;
+    return {
+      change: { kind: cancelled ? "preCancelled" : "queued", requestId, id, run, uses },
+      publish: () => {
+        this.#queue.register({ order, queuedAt, request, statusAt: queuedAt });
+        return request;
+      },
+    };
+  }
+
+  pauseUsage<P extends Mode = undefined>(requestId: string, mode?: P) {
+    return this.#mutate(mode, () => this.#controlUsage("usagePaused", name(requestId, "pauseUsage.requestId")));
+  }
+
+  resumeUsage<P extends Mode = undefined>(requestId: string, mode?: P) {
+    return this.#mutate(mode, () => this.#controlUsage("usageResumed", name(requestId, "resumeUsage.requestId")));
+  }
+
+  cancelUsage<P extends Mode = undefined>(requestId: string, mode?: P) {
+    return this.#mutate(mode, () => this.#controlUsage("cancelled", name(requestId, "cancelUsage.requestId")));
+  }
+
+  #controlUsage(kind: UsageControl, requestId: string): Plan<QueuedUsage | null> {
+    const current = this.#queue.get(requestId);
+    const status = kind === "usagePaused" ? "paused" : kind === "usageResumed" ? "pending" : "cancelled";
+    if (!current || current.status === status || (current.status !== "pending" && current.status !== "paused")) {
+      return { change: null, result: current };
+    }
+    return {
+      change: { kind, requestId },
+      publish: () => this.#queue.transition(requestId, status, this.#revision + 1),
+    };
+  }
+
+  #grant({ requestId, id, run, uses }: QueuedUsage): Plan<QueuedUsage> {
+    const plan = this.#setUsage([{ id, run, uses }], undefined, requestId);
+    if (!plan.change && !plan.result.ok) throw new Error(`Insufficient quota for queued request ${requestId}`);
+    return {
+      change: { kind: "granted", requestId, id, run, uses },
+      publish: () => {
+        // Remove the old holdings from the wait index before replacing them.
+        const granted = this.#queue.transition(requestId, "granted", this.#revision + 1);
+        if (plan.change) plan.publish();
+        return granted;
+      },
+    };
+  }
+
+  // Protect immediately eligible claims without dispatching a task from
+  // setUsage. Probe only contenders for this pool, once per revision. A host
+  // can drain admit() to resolve mutually exclusive claims and use any slack.
+  #claimed(name: string, balance: number) {
+    if ((this.#initial === "auto" && !this.#queue.used) || !this.#ready.maySelect) return 0;
+    const cached = this.#claims.get(name);
+    if (cached !== undefined) return cached;
+    let total = 0;
+    const count = (id: string, dynamic: boolean) => {
+      const entry = this.#ready.candidate(id);
+      if (!entry || (entry.queuedAt !== undefined) !== dynamic) return;
+      this.#admissionChecks++;
+      if (!this.#blocker(entry)) total = Math.min(balance, total + entry.task.uses[name]!);
+    };
+    for (const id of this.#queue.increasing(name)) {
+      count(id, true);
+      if (total === balance) break;
+    }
+    if (total < balance) for (const id of this.#reverse.get("uses")!.get(name)?.keys() ?? []) {
+      count(id, false);
+      if (total === balance) break;
+    }
+    this.#claims.set(name, total);
+    return total;
+  }
+
   setUsage<P extends Mode = undefined>(...args: SingleUsage<P>): Mutation<UsageResult, P>;
   setUsage<P extends Mode = undefined>(...args: BatchUsage<P>): Mutation<UsageResult, P>;
   setUsage(...args: SingleUsage<Mode> | BatchUsage<Mode>) {
@@ -604,14 +820,19 @@ export class State {
     });
   }
 
-  #usageUpdate(ticket: unknown, uses: unknown, path: string): UsageUpdate {
+  #original(ticket: unknown, path: string) {
     const raw = record(ticket, `${path}.ticket`, ["id", "run"], true);
     const current = this.#running.get(name(raw.id, `${path}.ticket.id`));
     if (!current || current !== ticket) throw new Error(`${path}.ticket: expected original running ticket`);
+    return current;
+  }
+
+  #usageUpdate(ticket: unknown, uses: unknown, path: string): UsageUpdate {
+    const current = this.#original(ticket, path);
     return { id: current.id, run: current.run, uses: readUses(uses, `${path}.uses`) };
   }
 
-  #setUsage(requests: readonly UsageUpdate[], batchPath?: string): Plan<UsageResult> {
+  #setUsage(requests: readonly UsageUpdate[], batchPath?: string, granting?: string): Plan<UsageResult> {
     const seen = new Set<string>();
     const update: UsageUpdate[] = [];
     // A transfer may exceed the safe integer range midway, even when its net change is zero.
@@ -623,6 +844,8 @@ export class State {
       seen.add(id);
       const before = this.#entry(id).task.uses;
       if (sameUses(before, uses)) continue;
+      const pending = this.#queue.pending(id);
+      if (pending && pending.requestId !== granting) throw new Error(`Cancel the pending usage request on ${id} first`);
       this.#checkQuotas(row, path);
       update.push(Object.freeze(row));
       for (const [key, n] of Object.entries(before)) net.set(key, (net.get(key) ?? 0n) - BigInt(n));
@@ -634,9 +857,11 @@ export class State {
     for (const [name, amount] of net) {
       if (amount <= 0n) continue;
       const { used, limit } = this.#pools.get(name)!;
-      if (amount > limit - used) {
+      const queued = !granting && amount <= limit - used ? this.#claimed(name, limit - used) : 0;
+      if (amount > limit - used - queued) {
         reasons.push({
           kind: "quota", name, used, limit,
+          ...(queued && { queued }),
           amount: amount <= Number.MAX_SAFE_INTEGER ? Number(amount) : amount.toString(),
         });
       }
@@ -647,6 +872,7 @@ export class State {
       publish: () => {
         for (const { id, uses } of update) {
           const entry = this.#entry(id);
+          if (!granting) this.#queue.replace(id, this.#revision + 1);
           const next = definition({ id, uses }, entry.task);
           this.#index(id, entry.task, next);
           entry.task = next;
@@ -675,6 +901,9 @@ export class State {
     return {
       change: { kind, id, blocked: Object.freeze(blocked) },
       publish: () => {
+        const pending = this.#queue.pending(id);
+        if (pending) this.#queue.transition(pending.requestId, "cancelled", this.#revision + 1);
+        this.#queue.residents.delete(id);
         this.#running.delete(id);
         for (const key of distinct(entry.task.mutex)) {
           this.#locks.delete(key);
@@ -692,28 +921,34 @@ export class State {
   }
 
   #snapshotHeader(): Omit<SnapshotData, "tasks"> {
+    const queue = this.#queue.snapshot();
     return {
       lastRun: this.#run,
       retired: [...this.#retired],
       limits: Object.fromEntries([...this.#pools].map(([key, pool]) => [key, pool.limit])),
       conditions: Object.fromEntries(this.#conditions),
+      ...(queue && { queue }),
+      ...(this.#initial !== "auto" && { initialCapacity: this.#initial }),
+      ...(this.#overCapacity.size && { initialExceeded: [...this.#overCapacity] }),
     };
   }
 
   snapshot(): Snapshot {
+    const header = this.#snapshotHeader();
+    if (header.queue) header.queue = structuredClone(header.queue);
     return checkpoint({
-      ...this.#snapshotHeader(),
+      ...header,
       tasks: structuredClone([...this.#tasks.values()]),
     }, this.#revision, this.#identity);
   }
 
-  static restore(input: unknown, deltas: unknown = []): State {
+  static restore(input: unknown, deltas: unknown = [], initial?: InitialCapacity): State {
     const snapshot = readSnapshot(input);
     const { revision, identity } = snapshot;
     if (checksum(snapshot, revision, identity) !== snapshot.checksum) {
       throw new Error("snapshot.checksum: contents do not match this revision and identity");
     }
-    const state = State.#rebuild(snapshot, revision, identity);
+    const state = State.#rebuild(snapshot, revision, identity, initial ?? snapshot.initialCapacity ?? "auto");
     for (const [i, value] of items(deltas, "deltas").entries()) {
       const path = `deltas[${i}]`;
       const delta = readDelta(value, path, state.#revision, state.#identity);
@@ -729,6 +964,17 @@ export class State {
   #replay(change: Change, path: string): Plan<unknown> {
     switch (change.kind) {
       case "condition": case "limit": return this.#configuration(change);
+      case "resident": return this.#resident(change.id, change.run, change.resident);
+      case "queued": case "preCancelled": return this.#enqueue(change.requestId, change, change.kind === "preCancelled");
+      case "usagePaused": case "usageResumed": case "cancelled":
+        return this.#controlUsage(change.kind, change.requestId);
+      case "granted": {
+        const request = this.#queue.get(change.requestId);
+        const first = this.#first();
+        if (request?.status !== "pending" || !first?.queuedAt || first.task.id !== request.id ||
+            this.#overCapacity.size) throw new Error(`${path}: grant is not the first eligible request`);
+        return this.#grant(request);
+      }
       case "usage": {
         const target = `${path}.update`;
         for (const [i, { id, run }] of change.update.entries()) {
@@ -747,17 +993,21 @@ export class State {
       case "retired": return this.#cleanup(change.ids);
       case "paused": case "pending": return this.#pause(change.ids, change.kind);
       case "stopped": return this.#stop(change.ids);
+      case "initialExceeded": return this.#expireInitial();
       case "running": {
         const entry = this.#entry(change.id);
         if (!this.#reasons(entry).next().done) throw new Error(`Cannot replay ineligible run for ${change.id}`);
+        if (this.#queue.size && this.#first()?.task.id !== change.id && !this.#eligible().includes(change.id)) {
+          throw new Error(`${path}: run bypasses a queued replacement`);
+        }
         return this.#start(entry, change.run);
       }
       case "succeeded": case "failed": return this.#settle(change.id, change.kind);
     }
   }
 
-  static #rebuild(snapshot: SnapshotData, revision: number, identity: string): State {
-    const state = new State();
+  static #rebuild(snapshot: SnapshotData, revision: number, identity: string, initial: InitialCapacity): State {
+    const state = new State(undefined, initial);
     state.#configure(snapshot);
     state.#revision = revision;
     state.#identity = identity;
@@ -772,7 +1022,22 @@ export class State {
       // A later limit reduction may leave the graph over capacity.
       if (status === "running" && entry.run !== null) state.#occupy(task, entry.run);
     }
-    for (const entry of snapshot.tasks) state.#ready.refresh(entry);
+    for (const id of snapshot.initialExceeded ?? []) {
+      if (!waiting(state.#entry(id).status) || state.#overCapacity.has(id)) {
+        throw new Error(`Invalid initial capacity failure on ${id}`);
+      }
+      state.#overCapacity.add(id);
+    }
+    // An old checkpoint may predate the failure index. A host with a migration
+    // policy explicitly owns those waiting declarations instead.
+    if (initial === "host") state.#overCapacity.clear();
+    for (const entry of snapshot.tasks) {
+      state.#ready.refresh(entry);
+      if (initial !== "host" && waiting(entry.status) && state.#overLimit(entry.task) !== undefined) {
+        state.#overCapacity.add(entry.task.id);
+      }
+    }
+    if (snapshot.queue) state.#queue.restore(snapshot.queue, state.#tasks.size + state.#retired.size, revision);
     return state;
   }
 
@@ -781,6 +1046,6 @@ export class State {
     return State.#rebuild({
       ...this.#snapshotHeader(),
       tasks: Array.from(this.#tasks.values(), entry => ({ ...entry })),
-    }, this.#revision, this.#identity);
+    }, this.#revision, this.#identity, this.#initial);
   }
 }

@@ -29,10 +29,27 @@ export type Status = "pending" | "paused" | "running" | "succeeded" | "failed" |
 export type Query = { status?: Status } & Partial<Record<Relation, string>>;
 export type Entry = { task: Definition; order: number; status: Status; run: string | null };
 
+export type QueuedUsage = Readonly<{
+  requestId: string; id: string; run: string; uses: Uses;
+  status: "pending" | "paused" | "granted" | "cancelled" | "exceeded" | "deadlock";
+}>;
+
+// An application follows the last task issued at registration. Revision breaks
+// ties between applications without renumbering any tasks (including retired IDs).
+export type Registration = {
+  order: number; queuedAt: number; request: QueuedUsage;
+  statusAt?: number; replacedAt?: number;
+};
+export type QueueData = { requests: Registration[]; retired: string[]; residents: string[] };
+export type InitialCapacity = "auto" | "strict" | "host";
+
 export type SnapshotData = Required<StateOptions> & {
   lastRun: number;
   retired: string[];
   tasks: Entry[];
+  queue?: QueueData;
+  initialCapacity?: InitialCapacity;
+  initialExceeded?: string[];
 };
 
 export type Snapshot = SnapshotData & {
@@ -315,15 +332,47 @@ function validateHistory(tasks: Map<string, Entry>, postorder: Set<string>, earl
   }
 }
 
+function readQueue(value: unknown): QueueData {
+  const raw = record(value, "snapshot.queue", ["requests", "retired", "residents"], true);
+  const requests = items(raw.requests, "snapshot.queue.requests").map((item, i): Registration => {
+    const path = `snapshot.queue.requests[${i}]`;
+    const row = record(item, path, ["order", "queuedAt", "request", "statusAt", "replacedAt"]);
+    const input = record(row.request, path + ".request", ["requestId", "id", "run", "uses", "status"], true);
+    const { status } = input;
+    if (status !== "pending" && status !== "paused" && status !== "granted" &&
+        status !== "cancelled" && status !== "exceeded") {
+      throw new Error(`${path}: invalid request status`);
+    }
+    return {
+      order: integer(row.order, path + ".order", 1), queuedAt: integer(row.queuedAt, path + ".queuedAt", 1),
+      request: Object.freeze({
+        requestId: name(input.requestId, path + ".requestId"), id: name(input.id, path + ".id"),
+        run: readRun(input.run, path + ".run"), uses: readUses(input.uses, path + ".uses"), status,
+      }),
+      ...("statusAt" in row && { statusAt: integer(row.statusAt, path + ".statusAt", 1) }),
+      ...("replacedAt" in row && { replacedAt: integer(row.replacedAt, path + ".replacedAt", 1) }),
+    };
+  });
+  return {
+    requests, retired: names(raw.retired, "snapshot.queue.retired"), residents: names(raw.residents, "snapshot.queue.residents"),
+  };
+}
+
 export function readSnapshot(value: unknown): Snapshot {
-  const raw = record(value, "snapshot", [
-    "version", "revision", "identity", "checksum", "lastRun", "limits", "conditions", "retired", "tasks",
-  ], true);
+  const fields = ["version", "revision", "identity", "checksum", "lastRun", "limits", "conditions", "retired", "tasks"];
+  const raw = record(value, "snapshot", [...fields, "queue", "initialCapacity", "initialExceeded"]);
+  for (const key of fields) {
+    if (raw[key] === undefined) throw new TypeError(`snapshot.${key}: required field missing`);
+  }
   if (raw.version !== 1) throw new RangeError("snapshot.version: expected 1");
   const revision = integer(raw.revision, "snapshot.revision");
   const identity = name(raw.identity, "snapshot.identity");
   const checksum = name(raw.checksum, "snapshot.checksum");
   const { limits, conditions } = raw;
+  const { initialCapacity } = raw;
+  if ("initialCapacity" in raw && initialCapacity !== "strict" && initialCapacity !== "host") {
+    throw new Error("snapshot.initialCapacity: expected strict or host");
+  }
   const config = options({ limits, conditions }, "snapshot");
   const lastRun = integer(raw.lastRun, "snapshot.lastRun");
   const retired = names(raw.retired, "snapshot.retired");
@@ -368,5 +417,8 @@ export function readSnapshot(value: unknown): Snapshot {
   validateHistory(tasks, postorder, sequences);
   return {
     version: raw.version, revision, identity, checksum, lastRun, retired, tasks: [...tasks.values()], ...config,
+    ...("queue" in raw ? { queue: readQueue(raw.queue) } : {}),
+    ...(initialCapacity === "strict" || initialCapacity === "host" ? { initialCapacity } : {}),
+    ...("initialExceeded" in raw && { initialExceeded: names(raw.initialExceeded, "snapshot.initialExceeded") }),
   };
 }

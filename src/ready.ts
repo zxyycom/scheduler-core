@@ -1,7 +1,13 @@
-import { waiting, type Entry } from "./model.ts";
+import { waiting, type Definition, type Entry } from "./model.ts";
 
-export function rank(a: Entry, b: Entry): number {
-  return b.task.priority - a.task.priority || a.order - b.order;
+export type Candidate = {
+  task: Pick<Definition, "id" | "priority" | "mutex" | "requires" | "uses">;
+  order: number;
+  queuedAt?: number;
+};
+
+export function rank(a: Candidate, b: Candidate): number {
+  return b.task.priority - a.task.priority || a.order - b.order || (a.queuedAt ?? 0) - (b.queuedAt ?? 0);
 }
 
 export type Blocker =
@@ -11,7 +17,7 @@ export type Blocker =
 // A linked node is either in the active heap (null), in a waiting bucket,
 // or in a group. Only individual items can belong to a group.
 type Wait = { bucket: Bucket; slot: number | Group };
-type Item = { entry: Entry; at: number; location: Group | Wait | null };
+type Item = { entry: Candidate; at: number; location: Group | Wait | null };
 type Group = { members: Item[]; common: Set<string>; at: number; location: Wait | null };
 type Node = Item | Group;
 type Bucket = {
@@ -109,7 +115,7 @@ export class Ready {
       if (waiting(status) || status === "running") remaining++;
     }
     if (remaining) this.#remaining.set(id, remaining);
-    else this.#insert(entry);
+    else this.insert(entry);
   }
 
   remove(id: string): void {
@@ -138,14 +144,17 @@ export class Ready {
       return;
     }
     this.#remaining.delete(id);
-    this.#insert(entry);
+    this.insert(entry);
   }
 
-  #insert(entry: Entry) {
+  insert(entry: Candidate) {
     const item: Item = { entry, at: -1, location: null };
     this.#items.set(entry.task.id, item);
     place(this.#active, this.#active.length, item);
   }
+
+  candidate(id: string) { return this.#items.get(id)?.entry; }
+  get maySelect() { return this.#active.length > 0 || this.#dirty.size > 0; }
 
   notify(kind: Blocker["kind"], name: string): void {
     const bucket = this.#waiting[kind].get(name);
@@ -210,7 +219,7 @@ export class Ready {
     this.#dirty.clear();
   }
 
-  first(probe: (entry: Entry) => Blocker | null, quotaBalance: (name: string) => number): Entry | undefined {
+  first(probe: (entry: Candidate) => Blocker | null, quotaBalance: (name: string) => number): Candidate | undefined {
     if (this.#dirty.size) this.#wake(quotaBalance);
     while (this.#active.length) {
       const node = this.#active[0]!;
@@ -228,7 +237,7 @@ export class Ready {
     return undefined;
   }
 
-  *entries(): Iterable<Entry> {
+  *entries(): Iterable<Candidate> {
     for (const item of this.#items.values()) yield item.entry;
   }
 }

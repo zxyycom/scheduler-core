@@ -1,0 +1,121 @@
+import assert from "node:assert/strict";
+import { State } from "../src/state.ts";
+
+// An externally controlled release is not an autonomous completion and is
+// not, by itself, a deadlock. Include waiters without holdings in diagnostics.
+{
+  const s = new State({ limits: { cpu: 1, gpu: 1 } });
+  s.edit({ add: [{ id: "a", uses: { gpu: 1 } }, { id: "b", uses: { cpu: 1 } }, { id: "c" }] });
+  const a = s.select().result!;
+  const b = s.select().result!;
+  const c = s.select().result!;
+  s.queueUsage(a, {}, "release");
+  s.pauseUsage("release");
+  assert.equal(s.queueUsage(b, { gpu: 1 }, "replace").result.status, "pending");
+  assert.equal(s.queueUsage(c, { gpu: 1 }, "empty").result.status, "pending");
+  const copy = State.restore(s.snapshot());
+  assert.equal(copy.admit().result, null);
+  assert.deepEqual(copy.stalledUsages().map(r => [r.requestId, r.reason]), [
+    ["release", "paused"], ["replace", "external"], ["empty", "external"],
+  ]);
+  copy.resumeUsage("release");
+  assert.deepEqual(copy.stalledUsages(), []);
+  assert.equal(copy.admit().result?.id, "a");
+  assert.equal(copy.admit().result?.id, "b");
+  s.cancelUsage("release");
+  s.setResident(a, true);
+  assert.deepEqual(State.restore(s.snapshot()).stalledUsages().map(r => r.reason), ["external", "external"]);
+  s.cancelUsage("replace");
+  assert.equal(s.queueUsage(b, { gpu: 1 }, "later").result.status, "pending");
+  s.settle(a);
+  assert.equal(s.admit().result?.id, "c");
+}
+
+// One independent completion opens the apparent cycle. A resident with the
+// same holdings is not evidence of a future release.
+{
+  const s = new State({ limits: { cpu: 1, gpu: 2 } });
+  s.edit({ add: [
+    { id: "cpu", uses: { cpu: 1 } },
+    { id: "gpu", uses: { gpu: 1 } },
+    { id: "external", uses: { gpu: 1 } },
+  ] });
+  const a = s.select().result!;
+  const b = s.select().result!;
+  const c = s.select().result!;
+  s.queueUsage(a, { gpu: 1 }, "A");
+  const base = s.snapshot();
+  const mark = s.setResident(c, true);
+  const restored = State.restore(base, [mark.delta]);
+  for (const state of [restored, State.restore(s.snapshot()), s.fork()]) {
+    const proposal = state.queueUsage(state.ticket(b.id, b.run)!, { cpu: 1 }, "B");
+    assert.equal(proposal.result.status, "deadlock");
+    assert.equal(proposal.delta, null);
+    assert.deepEqual(state.snapshot(), s.snapshot());
+  }
+  s.setResident(c, false);
+  assert.equal(s.queueUsage(b, { cpu: 1 }, "B").result.status, "pending");
+  assert.equal(s.admit().result, null);
+  // A later cut can stall existing requests without invalidating either
+  // target. Neither applicant is sacrificed, even across a restart.
+  const cut = s.fork();
+  cut.setLimit("gpu", 1);
+  const stalled = State.restore(cut.snapshot());
+  assert.deepEqual(stalled.stalledUsages().map(row => row.requestId), ["A", "B"]);
+  assert.equal(stalled.pendingUsageCount, 2);
+  stalled.cancelUsage("A");
+  stalled.cancelUsage("B");
+  const transfer = stalled.setUsage([
+    { ticket: stalled.ticket(b.id, b.run)!, uses: { cpu: 1 } },
+    { ticket: stalled.ticket(a.id, a.run)!, uses: { gpu: 1 } },
+  ]);
+  assert(transfer.result.ok); // net zero, despite already exceeding the new limit
+  assert.deepEqual(stalled.query({ uses: "gpu" }), ["cpu", "external"]);
+  s.settle(c);
+  assert.equal(s.admit().result?.id, a.id);
+  assert.equal(s.admit().result?.id, b.id);
+  assert.deepEqual(s.usage().quotas, { cpu: { limit: 1, used: 1 }, gpu: { limit: 2, used: 1 } });
+}
+
+// Eliminating the first holder is not enough: after it finishes the two
+// remaining holders would each need three more units, with only two free.
+{
+  const s = new State({ limits: { gpu: 4 } });
+  s.edit({ add: ["a", "b", "c"].map(id => ({ id, uses: { gpu: 1 } })) });
+  const a = s.select().result!;
+  const b = s.select().result!;
+  const c = s.select().result!;
+  s.queueUsage(a, { gpu: 2 }, "A");
+  s.queueUsage(b, { gpu: 4 }, "B");
+  assert.equal(s.queueUsage(c, { gpu: 4 }, "C").result.status, "deadlock");
+  assert.equal(s.pendingUsage(c.id), null);
+  assert.equal(s.usage().quotas.gpu.used, 3);
+  assert.equal(s.admit().result?.id, "a");
+  s.settle(a);
+  s.settle(c);
+  assert.equal(s.admit().result?.id, "b");
+}
+
+// Even after an independent holder finishes, overcommitment is debt, not
+// free capacity. A net reduction remains legal below the current holdings.
+{
+  const s = new State({ limits: { cpu: 1, gpu: 4 } });
+  s.edit({ add: [
+    { id: "a", uses: { cpu: 1 } },
+    { id: "b", uses: { gpu: 3 } },
+    { id: "external", uses: { gpu: 1 } },
+  ] });
+  const a = s.select().result!;
+  const b = s.select().result!;
+  s.select();
+  s.setLimit("gpu", 1);
+  s.queueUsage(a, { gpu: 1 }, "A");
+  assert.equal(s.queueUsage(b, { cpu: 1, gpu: 2 }, "B").result.status, "deadlock");
+  assert.deepEqual(s.get(b.id)!.task.uses, { gpu: 3 });
+  s.setLimit("gpu", 0);
+  assert.equal(s.queuedUsage("A")?.status, "exceeded");
+  assert.equal(s.queueUsage(b, { gpu: 2 }, "reduce").result.status, "pending");
+  assert.equal(s.admit().result?.id, "b");
+  assert.equal(s.usage().quotas.gpu.used, 3);
+  assert.equal(s.queueUsage(b, { gpu: 3 }, "increase").result.status, "exceeded");
+}

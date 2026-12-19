@@ -6,18 +6,23 @@ import {
 
 export type Configuration =
   | { kind: "condition"; name: string; enabled: boolean }
-  | { kind: "limit"; name: string; limit: number };
+  | { kind: "limit"; name: string; limit: number; exceeded?: readonly string[];
+      initialExceeded?: readonly string[]; blocked?: readonly string[] };
 
 export type UsageUpdate = Readonly<{ id: string; run: string; uses: Uses }>;
+export type UsageControl = "usagePaused" | "usageResumed" | "cancelled";
 
 export type Change = Readonly<
   | Configuration
   | { kind: "graph"; add: readonly Definition[]; update: readonly Readonly<Task>[];
       remove: readonly string[]; blocked: readonly string[] }
   | { kind: "retired" | "paused" | "pending"; ids: readonly string[] }
-  | { kind: "stopped"; ids: readonly string[]; blocked: readonly string[] }
+  | { kind: "stopped" | "initialExceeded"; ids: readonly string[]; blocked: readonly string[] }
   | { kind: "running"; id: string; run: string }
   | { kind: "usage"; update: readonly UsageUpdate[] }
+  | ({ kind: "queued" | "granted" | "preCancelled"; requestId: string } & UsageUpdate)
+  | { kind: UsageControl; requestId: string }
+  | { kind: "resident"; id: string; run: string; resident: boolean }
   | { kind: "succeeded" | "failed"; id: string; blocked: readonly string[] }
 >;
 
@@ -46,8 +51,11 @@ function digest(value: unknown): string {
 // Only checkpoints bind a complete image. Each subsequent link hashes the
 // normalized changed fields, never the unchanged graph or retired history.
 export function checksum(data: SnapshotData, revision: number, identity: string): string {
-  return digest([revision, identity, data.lastRun, data.limits,
-    data.conditions, data.retired, data.tasks]);
+  const fields: unknown[] = [revision, identity, data.lastRun, data.limits, data.conditions, data.retired, data.tasks];
+  if (data.queue) fields.push(data.queue);
+  if (data.initialCapacity) fields.push(data.initialCapacity);
+  if (data.initialExceeded) fields.push(data.initialExceeded);
+  return digest(fields);
 }
 
 export function checkpoint(data: SnapshotData, revision: number, identity: string): Snapshot {
@@ -70,9 +78,15 @@ function readChange(value: unknown, path: string): Change {
     case "condition":
       fields("name", "enabled");
       return { kind, name: name(raw.name, `${path}.name`), enabled: flag(raw.enabled, `${path}.enabled`) };
-    case "limit":
-      fields("name", "limit");
-      return { kind, name: name(raw.name, `${path}.name`), limit: integer(raw.limit, `${path}.limit`) };
+    case "limit": {
+      fields("name", "limit", ...["exceeded", "initialExceeded", "blocked"].filter(key => key in raw));
+      return {
+        kind, name: name(raw.name, `${path}.name`), limit: integer(raw.limit, `${path}.limit`),
+        ...("exceeded" in raw && { exceeded: names(raw.exceeded, `${path}.exceeded`) }),
+        ...("initialExceeded" in raw && { initialExceeded: names(raw.initialExceeded, `${path}.initialExceeded`) }),
+        ...("blocked" in raw && { blocked: names(raw.blocked, `${path}.blocked`) }),
+      };
+    }
     case "graph":
       fields("add", "update", "remove", "blocked");
       return {
@@ -84,12 +98,27 @@ function readChange(value: unknown, path: string): Change {
     case "retired": case "paused": case "pending":
       fields("ids");
       return { kind, ids: names(raw.ids, `${path}.ids`) };
-    case "stopped":
+    case "stopped": case "initialExceeded":
       fields("ids", "blocked");
       return { kind, ids: names(raw.ids, `${path}.ids`), blocked: names(raw.blocked, `${path}.blocked`) };
     case "running":
       fields("id", "run");
       return { kind, id: name(raw.id, `${path}.id`), run: readRun(raw.run, `${path}.run`) };
+    case "queued": case "granted": case "preCancelled":
+      fields("requestId", "id", "run", "uses");
+      return {
+        kind, requestId: name(raw.requestId, `${path}.requestId`), id: name(raw.id, `${path}.id`),
+        run: readRun(raw.run, `${path}.run`), uses: readUses(raw.uses, `${path}.uses`),
+      };
+    case "usagePaused": case "usageResumed": case "cancelled":
+      fields("requestId");
+      return { kind, requestId: name(raw.requestId, `${path}.requestId`) };
+    case "resident":
+      fields("id", "run", "resident");
+      return {
+        kind, id: name(raw.id, `${path}.id`), run: readRun(raw.run, `${path}.run`),
+        resident: flag(raw.resident, `${path}.resident`),
+      };
     case "usage":
       fields("update");
       return {
