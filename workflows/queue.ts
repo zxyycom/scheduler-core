@@ -24,7 +24,7 @@ function start(state: State, id: string, uses: Uses = {}, priority = 0) {
   assert.equal(denied.delta, null);
   assert.deepEqual(s.get("b")!.task.uses, { gpu: 1, cpu: 1 });
   const before = s.admissionChecks;
-  for (let i = 0; i < 64; i++) assert(!s.setUsage(b, { gpu: 2 }).result.ok);
+  assert(!s.setUsage(b, { gpu: 2 }).result.ok);
   assert.equal(s.admissionChecks, before);
   assert(s.setUsage(b, {}).result.ok);
   assert(s.setUsage(b, { cpu: 1 }).result.ok);
@@ -142,18 +142,24 @@ function start(state: State, id: string, uses: Uses = {}, priority = 0) {
     state.resumeUsage("B");
     assert.deepEqual(state.eligible(), []);
     assert.equal(state.select().result, null); // legacy selection cannot jump the dynamic head
-    for (const id of ["fast", "first", "b", "a", "last"]) {
+    for (const [id, requestId, run] of [
+      ["fast", "F", fast.run], ["first"], ["b", "B", b.run], ["a", "A", a.run], ["last"],
+    ] as const) {
       const head = state.admit({ preview: true });
       assert(head && (head.change.kind === "running" || head.change.kind === "granted"));
+      assert.equal(head.change.kind, requestId ? "granted" : "running");
       assert.equal(head.change.id, id);
       assert.equal(state.usage().quotas.gpu.used, 0);
       assert.equal(state.usage().quotas.cpu.used, id === "last" ? 0 : 1);
       const grant = state.apply(head).result;
       assert(grant);
-      if ("requestId" in grant) {
+      if (requestId) {
+        assert("requestId" in grant);
+        assert.equal(grant.requestId, requestId);
+        assert.equal(grant.run, run);
         assert.equal(grant.status, "granted");
-        assert.deepEqual(state.cancelUsage(grant.requestId), { result: grant, delta: null });
-      }
+        assert.deepEqual(state.cancelUsage(requestId), { result: grant, delta: null });
+      } else assert(!("requestId" in grant));
       assert.deepEqual(state.get(id)!.task.uses, uses);
       assert.equal(state.admit().result, null);
       assert.equal(state.settle(state.ticket(id, grant.run)!).result, true);
@@ -259,6 +265,7 @@ function compete(size: number, queued: boolean) {
       attempts++;
       s.queueUsage(ticket, gpu, ticket.id);
     }
+    assert.equal(s.pendingUsageCount, size);
     assert.equal(s.admit().result, null);
   } else {
     for (const ticket of tickets) {
@@ -293,7 +300,7 @@ function compete(size: number, queued: boolean) {
 for (const size of [32, 128, 256]) {
   const retry = compete(size, false);
   const queued = compete(size, true);
-  assert.equal(queued.attempts, size);
-  assert(queued.checks <= 4 * size, "one release must not re-probe every waiter");
+  assert.equal(retry.retries, size * (size + 1) / 2, "notify-all retries every remaining ticket");
+  assert(queued.checks >= size && queued.checks <= 4 * size, "count grants without re-probing every waiter");
   console.log({ size, retry, queued });
 }

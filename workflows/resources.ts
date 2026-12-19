@@ -28,9 +28,9 @@ test("共享子图按路径累计贡献，冷、热换算及直接需求汇合�
     root = "sum" + i;
     graph[root] = { ["a" + i]: 1, ["b" + i]: 1 };
   }
-  const uses = compileResources({ gpu: 1 }, graph, { job: root });
+  const uses = compileResources({ gpu: 1 }, graph, { job: root, peer: root });
   assert.deepEqual(uses({ sum19: 1 }), { gpu: 2 ** 20 });
-  const demand = { job: 3, sum19: 2, a20: 1, b20: 1, gpu: 1 };
+  const demand = { job: 1, peer: 2, sum19: 2, a20: 1, b20: 1, gpu: 1 };
   const expected = { gpu: 3 * 2 ** 40 + 4 * 2 ** 20 + 1 };
   assert.deepEqual(uses(demand), expected);
   assert.deepEqual(uses(demand), expected);

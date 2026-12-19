@@ -61,8 +61,13 @@ import { State } from "../src/state.ts";
   const cut = s.fork();
   cut.setLimit("gpu", 1);
   const stalled = State.restore(cut.snapshot());
-  assert.deepEqual(stalled.stalledUsages().map(row => row.requestId), ["A", "B"]);
   assert.equal(stalled.pendingUsageCount, 2);
+  stalled.add({ id: "follower" });
+  stalled.queueUsage(stalled.select().result!, { cpu: 1 }, "follow");
+  assert.deepEqual(Object.fromEntries(stalled.stalledUsages().map(row => [row.requestId, row.reason])), {
+    A: "deadlock", B: "deadlock", follow: "blocked",
+  });
+  stalled.cancelUsage("follow");
   stalled.cancelUsage("A");
   stalled.cancelUsage("B");
   const transfer = stalled.setUsage([
@@ -90,8 +95,12 @@ import { State } from "../src/state.ts";
   assert.equal(s.queueUsage(c, { gpu: 4 }, "C").result.status, "deadlock");
   assert.equal(s.pendingUsage(c.id), null);
   assert.equal(s.usage().quotas.gpu.used, 3);
+  // One unit less opens exactly one completion chain: A frees C, then C frees B.
+  assert.equal(s.queueUsage(c, { gpu: 3 }, "C").result.status, "pending");
+  assert.deepEqual(s.stalledUsages(), []);
   assert.equal(s.admit().result?.id, "a");
   s.settle(a);
+  assert.equal(s.admit().result?.id, "c");
   s.settle(c);
   assert.equal(s.admit().result?.id, "b");
 }
