@@ -1,6 +1,6 @@
 import { hash } from "node:crypto";
 import {
-  definition, flag, integer, items, name, names, readRun, readTask, readUses, record,
+  definition, flag, integer, items, name, names, readRun, readTask, readUsageTarget, record,
   type Definition, type Snapshot, type SnapshotData, type Task, type Uses,
 } from "./model.ts";
 
@@ -106,10 +106,7 @@ function readChange(value: unknown, path: string): Change {
       return { kind, id: name(raw.id, `${path}.id`), run: readRun(raw.run, `${path}.run`) };
     case "queued": case "granted": case "preCancelled":
       fields("requestId", "id", "run", "uses");
-      return {
-        kind, requestId: name(raw.requestId, `${path}.requestId`), id: name(raw.id, `${path}.id`),
-        run: readRun(raw.run, `${path}.run`), uses: readUses(raw.uses, `${path}.uses`),
-      };
+      return { kind, requestId: name(raw.requestId, `${path}.requestId`), ...readUsageTarget(raw, path) };
     case "usagePaused": case "usageResumed": case "cancelled":
       fields("requestId");
       return { kind, requestId: name(raw.requestId, `${path}.requestId`) };
@@ -125,10 +122,7 @@ function readChange(value: unknown, path: string): Change {
         kind,
         update: items(raw.update, `${path}.update`).map((item, i) => {
           const key = `${path}.update[${i}]`;
-          const row = record(item, key, ["id", "run", "uses"], true);
-          return {
-            id: name(row.id, `${key}.id`), run: readRun(row.run, `${key}.run`), uses: readUses(row.uses, `${key}.uses`),
-          };
+          return readUsageTarget(record(item, key, ["id", "run", "uses"], true), key);
         }),
       };
     case "succeeded": case "failed":

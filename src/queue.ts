@@ -1,7 +1,8 @@
-import { sameUses, type Entry, type QueueData, type QueuedUsage, type Registration, type Uses } from "./model.ts";
+import { sameUses, waiting, type Entry, type QueueData, type QueuedUsage, type Registration, type Uses } from "./model.ts";
 import type { Ready } from "./ready.ts";
 
 export type UsageStall = QueuedUsage & { reason: "paused" | "external" | "deadlock" | "blocked" };
+type Admission = { status: "pending"; need: Uses } | { status: "cancelled" | "exceeded" | "deadlock"; need?: never };
 
 function units(uses: Uses, key: string) {
   return Object.hasOwn(uses, key) ? uses[key]! : 0;
@@ -47,79 +48,118 @@ export class UsageQueue {
 
   #held(id: string) { return this.#tasks.get(id)!.task.uses; }
 
-  // Pending tickets cannot change their holdings. This subtotal lets an
-  // unrelated holder join a busy queue without walking all earlier waiters.
-  #account(id: string, sign: 1 | -1) {
+  #account(totals: Map<string, number>, id: string, sign: 1 | -1 = 1) {
     for (const [key, amount] of Object.entries(this.#held(id))) {
-      const units = (this.#waitingUnits.get(key) ?? 0) + sign * amount;
-      if (units) this.#waitingUnits.set(key, units);
-      else this.#waitingUnits.delete(key);
+      const total = (totals.get(key) ?? 0) + sign * amount;
+      if (total) totals.set(key, total);
+      else totals.delete(key);
     }
   }
 
-  check(requestId: string, id: string, target: Uses, cancelled: boolean) {
+  // Residents can change usage immediately; only pending tickets have
+  // immutable holdings suitable for a persistent subtotal.
+  #residentUnits() {
+    const totals = new Map<string, number>();
+    for (const id of this.residents) this.#account(totals, id);
+    return totals;
+  }
+
+  check(requestId: string, id: string, target: Uses, cancelled: boolean): Admission {
     if (this.#history.has(requestId) || this.#retired.has(requestId)) {
       throw new Error(`Duplicate usage request ${requestId}`);
     }
     if (this.#active.has(id)) throw new Error(`Already waiting for usage on ${id}`);
-    if (cancelled) return "cancelled";
+    if (cancelled) return { status: "cancelled" };
     if (this.residents.has(id)) throw new Error(`Resident ${id} cannot promise completion after admission`);
     const held = this.#held(id);
     const need = increases(held, target);
     let blocked = false;
     for (const [name, amount] of Object.entries(need)) {
       const { limit, used } = this.#pools.get(name)!;
-      if (target[name]! > limit) return "exceeded";
+      if (target[name]! > limit) return { status: "exceeded" };
       const waiting = this.#waitingUnits.get(name) ?? 0;
       if (amount > limit - used && waiting && (this.residents.size || target[name]! > limit - waiting)) blocked = true;
     }
-    // A non-holder cannot close a resource cycle. A holder that fits after
-    // independent completions can go first, preserving existing escape paths.
-    if (blocked && Object.keys(held).length) {
-      const { remaining } = this.#reduce(true, { id, need });
-      // A bystander behind a pre-existing stall is not closing a new loop.
-      if (remaining.has(id) && remaining.size > this.#reduce(true).remaining.size + 1) return "deadlock";
+    // Joining cannot close a cycle unless an existing waiter needs a pool
+    // held by this ticket. This also excludes every non-holder.
+    if (blocked && Object.keys(held).some(key => this.#byQuota.has(key))) {
+      const { remaining, fits } = this.#reduce(this.#residentUnits(), true, { id, need });
+      // At the fixed point, removing this ticket must unblock at least one
+      // other holder. Otherwise it only joined a pre-existing stall.
+      if (remaining.has(id)) {
+        for (const other of remaining.keys()) {
+          if (other !== id && fits(other, this.#holders.get(other)!, held)) return { status: "deadlock" };
+        }
+      }
     }
-    return "pending";
+    return { status: "pending", need };
   }
 
   // Diagnostics never assume a resume or an external release. A rejection
   // needs stronger evidence: even allowing resumption, a shortage must depend
   // on another waiting holder, not just on a resident or the ticket itself.
-  #reduce(proveCycle: boolean, candidate?: { id: string; need: Uses }) {
-    const resident = new Map<string, number>();
-    for (const id of this.residents) {
-      for (const [key, n] of Object.entries(this.#held(id))) resident.set(key, (resident.get(key) ?? 0) + n);
-    }
+  #reduce(resident: ReadonlyMap<string, number>, proveCycle: boolean, candidate?: { id: string; need: Uses }) {
     const held = new Map(this.#waitingUnits);
-    const remaining = new Map(this.#holders);
-    if (candidate) {
-      remaining.set(candidate.id, candidate.need);
-      for (const [key, n] of Object.entries(this.#held(candidate.id))) held.set(key, (held.get(key) ?? 0) + n);
-    }
-    const fits = (id: string, demand: Uses) => Object.entries(demand).every(([key, n]) => {
-      const waiting = held.get(key) ?? 0;
-      const balance = this.#pools.get(key)!.limit - (resident.get(key) ?? 0) - waiting;
-      return n <= balance || (proveCycle && waiting === units(this.#held(id), key));
-    });
-    let previous: number;
-    do {
-      previous = remaining.size;
-      for (const [id, demand] of remaining) {
-        if (!proveCycle && this.pending(id)?.status === "paused") continue;
-        if (!fits(id, demand)) continue;
-        remaining.delete(id);
-        // After granting and completing, only the original holdings are
-        // returned to the pre-grant balance, not the entire target.
-        for (const [key, n] of Object.entries(this.#held(id))) held.set(key, held.get(key)! - n);
+    if (candidate) this.#account(held, candidate.id);
+
+    // Held totals only decrease. Each shortage clears once, at the largest
+    // held total permitting this increase. Keep actual debt after a limit cut.
+    const threshold = (id: string, key: string, n: number) => {
+      const available = this.#pools.get(key)!.limit - (resident.get(key) ?? 0) - n;
+      return proveCycle ? Math.max(available, units(this.#held(id), key)) : available;
+    };
+    const remaining = new Map<string, number>();
+    const shortages = new Map<string, { id: string; at: number }[]>();
+    const ready: string[] = [];
+    const consider = (id: string, need: Uses) => {
+      if (!proveCycle && this.pending(id)?.status === "paused") {
+        remaining.set(id, 0);
+        return;
       }
-    } while (remaining.size && remaining.size < previous);
+      let count = 0;
+      for (const [key, n] of Object.entries(need)) {
+        const at = threshold(id, key, n);
+        if ((held.get(key) ?? 0) <= at) continue;
+        let bucket = shortages.get(key);
+        if (!bucket) shortages.set(key, bucket = []);
+        bucket.push({ id, at });
+        count++;
+      }
+      if (count) remaining.set(id, count);
+      else ready.push(id);
+    };
+    for (const [id, need] of this.#holders) consider(id, need);
+    if (candidate) consider(candidate.id, candidate.need);
+    if (ready.length) {
+      for (const bucket of shortages.values()) bucket.sort((a, b) => a.at - b.at);
+    }
+    for (const id of ready) {
+      // Completion returns the original holdings, not the entire target.
+      for (const [key, n] of Object.entries(this.#held(id))) {
+        const total = held.get(key)! - n;
+        held.set(key, total);
+        const bucket = shortages.get(key);
+        while (bucket?.length && bucket[bucket.length - 1]!.at >= total) {
+          const next = bucket.pop()!.id;
+          const count = remaining.get(next)! - 1;
+          if (count) remaining.set(next, count);
+          else {
+            remaining.delete(next);
+            ready.push(next);
+          }
+        }
+      }
+    }
+    const fits = (id: string, demand: Uses, without?: Uses) => Object.entries(demand).every(([key, n]) =>
+      (held.get(key) ?? 0) - (without ? units(without, key) : 0) <= threshold(id, key, n));
     return { remaining, fits };
   }
 
   stalled(): UsageStall[] {
-    const { remaining, fits } = this.#reduce(false);
-    const closed = remaining.size ? this.#reduce(true) : undefined;
+    if (!this.size) return [];
+    const resident = this.#residentUnits();
+    const { remaining, fits } = this.#reduce(resident, false);
+    const closed = remaining.size ? this.#reduce(resident, true) : undefined;
     const result: UsageStall[] = [];
     for (const row of this.#active.values()) {
       const { id } = row;
@@ -134,7 +174,7 @@ export class UsageQueue {
 
   exceeding(name: string, limit: number) {
     const ids: string[] = [];
-    for (const id of this.#byQuota.get(name) ?? []) {
+    for (const id of this.increasing(name)) {
       const request = this.#active.get(id)!;
       if (request.uses[name]! > limit) ids.push(request.requestId);
     }
@@ -147,21 +187,19 @@ export class UsageQueue {
     this.#ready.insert({ order, queuedAt, task: { id, priority, uses, requires: [], mutex: [] } });
   }
 
-  register(row: Registration) {
+  register(row: Registration, need: Uses | undefined) {
     const { request } = row;
-    const { id, requestId, status, uses } = request;
+    const { id, requestId, status } = request;
     this.#history.set(requestId, row);
     if (status === "granted") this.#lastGrant.set(id, requestId);
     let group = this.#byTask.get(id);
     if (!group) this.#byTask.set(id, group = new Set());
     group.add(requestId);
-    if (status !== "pending" && status !== "paused") return;
-    const held = this.#held(id);
-    const need = increases(held, uses);
+    if (!need) return;
     this.#active.set(id, request);
-    if (Object.keys(held).length) {
+    if (Object.keys(this.#held(id)).length) {
       this.#holders.set(id, need);
-      this.#account(id, 1);
+      this.#account(this.#waitingUnits, id);
     }
     for (const key of Object.keys(need)) {
       let bucket = this.#byQuota.get(key);
@@ -171,7 +209,7 @@ export class UsageQueue {
     if (status === "pending") this.#insert(row, need);
   }
 
-  transition(requestId: string, status: QueuedUsage["status"], statusAt: number) {
+  transition(requestId: string, status: Exclude<QueuedUsage["status"], "deadlock">, statusAt: number) {
     const row = this.#history.get(requestId)!;
     const { id, uses } = row.request;
     const request = Object.freeze({ ...row.request, status });
@@ -179,13 +217,14 @@ export class UsageQueue {
     this.#history.set(requestId, updated);
     if (status === "granted") this.#lastGrant.set(id, requestId);
     if (row.request.status === "pending") this.#ready.remove(id);
-    if (status === "pending" || status === "paused") {
+    const need = this.#holders.get(id) ?? uses;
+    if (waiting(status)) {
       this.#active.set(id, request);
-      if (status === "pending") this.#insert(updated, increases(this.#held(id), uses));
+      if (status === "pending") this.#insert(updated, need);
     } else {
       this.#active.delete(id);
-      if (this.#holders.delete(id)) this.#account(id, -1);
-      for (const key of Object.keys(uses)) {
+      if (this.#holders.delete(id)) this.#account(this.#waitingUnits, id, -1);
+      for (const key of Object.keys(need)) {
         const bucket = this.#byQuota.get(key);
         if (bucket?.delete(id) && !bucket.size) this.#byQuota.delete(key);
       }
@@ -212,7 +251,7 @@ export class UsageQueue {
   }
 
   snapshot(): QueueData | undefined {
-    if (!this.#history.size && !this.#retired.size && !this.residents.size) return;
+    if (!this.used && !this.residents.size) return;
     return { requests: [...this.#history.values()], retired: [...this.#retired], residents: [...this.residents] };
   }
 
@@ -227,7 +266,17 @@ export class UsageQueue {
     }
     let lastTime = 0, lastOrder = 0;
     const lastChange = new Map<string, number>();
-    const occupied = new Set<number>();
+    // A limit cut or batch replacement can affect multiple tickets in one
+    // revision. Registrations, grants and individual controls cannot share it.
+    type RevisionUse = "exclusive" | "exceeded" | "usage";
+    const occupied = new Map<number, RevisionUse>();
+    function reserve(requestId: string, time: number, kind: RevisionUse = "exclusive") {
+      const previous = occupied.get(time);
+      if (previous && (kind === "exclusive" || previous !== kind)) {
+        throw new Error(`Invalid usage request ${requestId}: conflicting revision ${time}`);
+      }
+      occupied.set(time, kind);
+    }
     for (const row of data.requests) {
       const { request, order, queuedAt, statusAt, replacedAt } = row;
       const { id, requestId, run, status, uses } = request;
@@ -238,22 +287,35 @@ export class UsageQueue {
       const changed = statusAt ?? earliest;
       if (!entry || entry.run !== run || this.#active.has(id) ||
           this.#history.has(requestId) || this.#retired.has(requestId) ||
-          queuedAt <= lastTime || queuedAt <= (lastChange.get(id) ?? 0) || occupied.has(queuedAt) ||
-          changed < earliest || changed > revision || (statusAt && occupied.has(statusAt)) ||
+          queuedAt <= lastTime || queuedAt <= (lastChange.get(id) ?? 0) ||
+          changed < earliest || changed > revision ||
           (status === "pending" && statusAt === queuedAt + 1) ||
           (status === "granted" && entry.status !== "running" && changed >= revision) ||
-          (replacedAt && (status !== "granted" || replacedAt <= changed || replacedAt > revision)) ||
+          (replacedAt && (status !== "granted" || replacedAt <= changed || replacedAt > revision ||
+            (entry.status !== "running" && replacedAt === revision))) ||
           order < lastOrder || order < entry.order || order > issued ||
           Object.keys(uses).some(key => !this.#pools.has(key))) {
         throw new Error(`Invalid usage request ${requestId}`);
       }
-      occupied.add(queuedAt);
-      if (statusAt && status === "granted") occupied.add(statusAt);
+      // Only an immediate change marks a grant as replaced. It cannot occur
+      // during a later wait or after a newer grant on the same ticket.
+      const previous = this.#lastGrant.get(id);
+      const replacement = previous && this.#history.get(previous)!.replacedAt;
+      if (replacement && replacement >= queuedAt &&
+          (waiting(status) || status === "granted" || replacement <= changed)) {
+        throw new Error(`Invalid usage request ${requestId}: overlapping replacement`);
+      }
+      reserve(requestId, queuedAt);
+      if (statusAt && statusAt !== queuedAt) {
+        reserve(requestId, statusAt, status === "exceeded" ? "exceeded" : "exclusive");
+      }
+      if (replacedAt) reserve(requestId, replacedAt, "usage");
       lastChange.set(id, changed);
-      if (status === "pending" || status === "paused") {
+      let need: Uses | undefined;
+      if (waiting(status)) {
         // A limit cut can stall a valid queue. Do not repeat the original
         // deadlock check against the new balances when rebuilding it.
-        const need = increases(entry.task.uses, uses);
+        need = increases(entry.task.uses, uses);
         if (entry.status !== "running" || this.residents.has(id) ||
             Object.keys(need).some(key => uses[key]! > this.#pools.get(key)!.limit)) {
           throw new Error(`Invalid pending usage request ${requestId}`);
@@ -261,7 +323,7 @@ export class UsageQueue {
       }
       lastTime = queuedAt;
       lastOrder = order;
-      this.register(row);
+      this.register(row, need);
     }
     for (const [id, key] of this.#lastGrant) {
       const row = this.#history.get(key)!;

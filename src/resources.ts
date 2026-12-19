@@ -80,13 +80,13 @@ export function compileResources(
   return uses => {
     const result = new Map<string, number>();
     const pending = new Map<string, number>();
-    let prepared = false;
     for (const [key, amount] of Object.entries(readUses(uses, "uses"))) {
       const root = targets.get(key) ?? known(key);
-      if (!graph.has(root)) {
-        add(result, root, amount);
-        continue;
-      }
+      // Multiple logical names can share even a large, already cached vector.
+      add(graph.has(root) ? pending : result, root, amount);
+    }
+    let prepared = false;
+    for (const [root, amount] of pending) {
       // Materialize at most one new unit vector per call. Expand all other cold
       // roots together rather than walking a long common suffix for each one.
       let unit = units.get(root);
@@ -96,8 +96,10 @@ export function compileResources(
         units.set(root, unit);
         prepared = true;
       }
-      if (unit) include(result, unit, amount);
-      else add(pending, root, amount);
+      if (unit) {
+        include(result, unit, amount);
+        pending.delete(root);
+      }
     }
     if (pending.size) expand(pending, result);
     // The host can iterate pools for diagnostics or serialize them. Cache warmth

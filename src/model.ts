@@ -214,7 +214,7 @@ export function readEdit(input: unknown, path = "edit") {
   };
 }
 
-export function waiting(status: Status) {
+export function waiting(status: Status | QueuedUsage["status"]) {
   return status === "pending" || status === "paused";
 }
 
@@ -290,6 +290,14 @@ export function readRun(value: unknown, path: string): string {
   return value;
 }
 
+// Queue receipts and both kinds of usage delta carry the same ticket target.
+// The enclosing record owns the exact field list (including kind/status).
+export function readUsageTarget(raw: Record<string, unknown>, path: string) {
+  return {
+    id: name(raw.id, `${path}.id`), run: readRun(raw.run, `${path}.run`), uses: readUses(raw.uses, `${path}.uses`),
+  };
+}
+
 function validateHistory(tasks: Map<string, Entry>, postorder: Set<string>, earliestRun: Map<string, number>) {
   // A stopped task has no run. A blocked task inherits the earliest possible
   // failure from its prerequisites, including transitive failures.
@@ -346,8 +354,7 @@ function readQueue(value: unknown): QueueData {
     return {
       order: integer(row.order, path + ".order", 1), queuedAt: integer(row.queuedAt, path + ".queuedAt", 1),
       request: Object.freeze({
-        requestId: name(input.requestId, path + ".requestId"), id: name(input.id, path + ".id"),
-        run: readRun(input.run, path + ".run"), uses: readUses(input.uses, path + ".uses"), status,
+        requestId: name(input.requestId, path + ".request.requestId"), ...readUsageTarget(input, path + ".request"), status,
       }),
       ...("statusAt" in row && { statusAt: integer(row.statusAt, path + ".statusAt", 1) }),
       ...("replacedAt" in row && { replacedAt: integer(row.replacedAt, path + ".replacedAt", 1) }),
@@ -368,8 +375,7 @@ export function readSnapshot(value: unknown): Snapshot {
   const revision = integer(raw.revision, "snapshot.revision");
   const identity = name(raw.identity, "snapshot.identity");
   const checksum = name(raw.checksum, "snapshot.checksum");
-  const { limits, conditions } = raw;
-  const { initialCapacity } = raw;
+  const { limits, conditions, initialCapacity } = raw;
   if ("initialCapacity" in raw && initialCapacity !== "strict" && initialCapacity !== "host") {
     throw new Error("snapshot.initialCapacity: expected strict or host");
   }
