@@ -5,7 +5,7 @@
 `pending` 和 `paused` 合称为**待发项**。判断能否派发分两步：
 
 1. **就绪**：任务是 `pending`，`dependsOn` 指向的任务都已成功，`observes` 指向的任务都已结束。
-2. **可选**：就绪项要求的开关全开、互斥锁都可用、每项额度都够。开关、锁或额度暂时不满足时仍是 `pending`，可用 [`diagnose(id)`](#查询与诊断) 查原因。
+2. **满足约束**：就绪项要求的开关全开、互斥锁都可用、每项额度都够。暂时不满足时仍是 `pending`，可用 [`diagnose(id)`](#查询与诊断) 查原因。超过容量见[初次超限模式](#初次超限模式)；与运行项竞争时还要看[排队次序](#动态排队)。
 
 选中即转为 `running`，结算后为 `succeeded` 或 `failed`。待发项被停止时转为 `stopped`；若 `dependsOn` 指向的任务结束但未成功，待发项转为 `blocked`。这四种终态都能满足结束观察。
 
@@ -20,7 +20,7 @@
 
 ## 编辑任务图
 
-`new State()` 创建空图。可用 `new State({ conditions, limits })` 设置[初始约束](#准入与结算)。
+`new State()` 创建空图。用 `new State({ conditions, limits }, initial)` 设置[初始约束](#准入与结算)和[初次超限模式](#初次超限模式)。两个参数都可省略。
 
 `add(task)` 等价于 `edit({ add: [task] })`。任务只必填 `id`，在同一张图中唯一。ID 和各类名称都用非空白字符串。其余字段按需组合：
 
@@ -79,8 +79,8 @@ console.log(state.eligible()); // ['new']
 | --- | --- |
 | 单项声明与执行 | `get(id)` 返回 `{ task, order, status, run }` 或 `null`。`run` 在未执行时为 `null` |
 | 谁引用某对象 | `query(filter)` 返回按优先级和加入顺序排列的 ID；`count(filter)` 统计同一批成员。省略筛选时包含仍在图中的所有任务，包括终态 |
-| 当前能选谁 | `eligible()` 返回按默认顺序排列的合法 ID，不占用资源 |
-| 为什么不能选 | `diagnose(id)` 返回原因数组，空数组表示此刻可选。未知 ID 抛错 |
+| 当前能选谁 | `eligible()` 返回可由 `select` 选择的初次任务 ID，不占用资源。有[动态排队](#动态排队)时只列排在首个可获配动态申请之前的候选 |
+| 哪条约束未满足 | `diagnose(id)` 返回原因数组，空数组表示该任务自身约束满足，不代表排在动态申请之前。未知 ID 抛错 |
 | 占用汇总 | `usage()` 返回在途数 `running`、各额度的 `quotas[name].used` 与 `limit`、互斥持有者 `mutex[name]` |
 
 `filter` 可组合 `status`、`dependsOn`、`observes`、`requires`、`mutex`、`uses`。每类关系填一个目标名，字段间取交集。重复引用只计一个成员；同名开关、任务、互斥和额度分开查。
@@ -99,14 +99,15 @@ console.log(state.eligible()); // ['new']
 | `conditions`：名称到布尔值 | `setCondition(name, enabled)` | 只影响要求该开关的后续选择。重开后可直接再选 |
 | `limits`：名称到非负安全整数 | `setLimit(name, limit)` | 定义或调整具名额度。只限制声明该额度的任务 |
 
-这两种设置的 `result` 均为 `undefined`，是否有变化看 `delta`。关闭开关或降低上限都保留在途占用。任务可以声明超过当前上限的需求，只要额度已定义；选中时每项都须满足 `申请量 <= limit - used`。
+这两种设置的 `result` 均为 `undefined`，是否有变化看 `delta`。关闭开关或降低上限都保留在途占用。初次派发要求每个池都满足 `申请量 <= limit - used`。上限为零与余量为零的区别见[初次超限模式](#初次超限模式)。
 
 **限制并发**：例如定义 `limits: { parallel: 2 }`，让组内每项从选中到结算一直持有 `uses: { parallel: 1 }`，该组就最多同时运行两项。`parallel` 是普通额度名，未声明它的任务不受此限制。`usage().running` 只统计在途数。
 
 | 需要什么 | 调用与行为 |
 | --- | --- |
-| 只取下一项 | `select()` 按优先级从高到低、同级按首次加入顺序选择，找到首个可选项即停。受阻项恢复后按原顺序竞争 |
+| 只取初次票据 | `select()` 按优先级从高到低、同级按首次加入顺序选择。受阻项恢复后按原顺序竞争。若首个能获配的是动态申请则返回空结果 |
 | 自行选择或等待 | `select(policy)` 将 `eligible()` 所列的全部 ID 按相同顺序交给同步策略。策略从只读数组中选一个 ID 或返回 `null`。非法选择或重入修改当前实例会抛错 |
+| 同时处理初次和动态申请 | [`admit()`](#动态排队) 每次最多提交一次变更。检查 `delta` 和 `result`，不接收 `policy` |
 
 按 `select` 的 `result` 决定下一步：
 
@@ -114,6 +115,34 @@ console.log(state.eligible()); // ['new']
 - **返回 `null`**：本次未占用资源。没有可选项时策略不会被调用；有候选时策略也可[主动等待](../../workflows/README.md#等待还是补位)。宿主根据回执、条件变化或新增任务决定何时再选。
 
 **结算**：`settle(ticket, ok = true)` 的 `ok` 表示执行是否成功，`result` 表示回执是否受理。本实例的在途原票据首次结算返回 `true`，任务转为 `succeeded` 或 `failed`，归还剩余占用和互斥。票据副本、其他实例的票据或重复回执返回 `false`。
+
+### 初次超限模式
+
+容量是 `limit`，余量是 `limit - used`。申请 1 份，容量为 1 但已用完，可以等归还；容量为 0，全部归还也不够。临时停发用开关或暂停，不要用降额代替。构造时的第二个参数 `initial` 决定谁处理**待发项**的超限：
+
+| 模式 | 新增或修改初始需求、降低上限时 |
+| --- | --- |
+| `"strict"` | 新增或改出的超限需求使整次编辑抛错。降额时超限的待发项（含暂停项）转为 `stopped`；`limit` 增量的 `initialExceeded` 列出这些 ID，`blocked` 列出受阻下游。再扩容不复活 |
+| `"auto"`（默认） | 兼容只用 `select()` 的旧图：允许超限声明等扩容。登记过动态申请后，后续编辑和降额按严格模式处理。仅调用 `admit()` 不会永久切换模式 |
+| `"host"` | 宿主自行拒绝新超限需求、处理降额和旧单迁移。内核仍检查额度名和派发余量，不自动停止初次超限项 |
+
+**从旧接口切换**：`auto` 下，待发项的超限记录会随快照保存。只扩容、不改需求，旧 `select()` 可以在条件满足后发票；若改用 `admit()`，它会先按记录停止这些待发项。要在统一准入下保留旧单等待，用 `host` 并由宿主处理迁移。各模式都保留已获配的在途票据，[动态申请的超限](#控制等待)另行处理。
+
+## 组合换算
+
+用 [compileResources](../../src/resources.ts) 固定本次采用的池名、组合关系与映射。每次输入逻辑需求，返回给任务的实际 `uses`。容量变化用 `setLimit` 处理，组合定义变化则为后续调用重新编译，保留原票据的换算规则。
+
+```ts
+import { compileResources } from "./src/resources.ts";
+
+const limits = { gpu: 2, memory: 16, preview: 1 };
+const demand = compileResources(limits, {
+  preview: { render: 1 }, render: { gpu: 1, memory: 8 },
+}, { gpu: "preview" });
+const uses = demand({ gpu: 1, memory: 1 }); // preview: 1、gpu: 1、memory: 9
+```
+
+映射只作用一次，组合内部按原名展开。列在 `limits` 中的节点即使容量为零也计入自身；仅有组合定义的别名只换算。多个来源到同一池时累加，倍率和结果必须是正安全整数。编译时检查环、未知引用和空别名；换算不检查当前容量，也不扣减。宿主限制允许的映射，向 `State` 提交换算后的实际用量。
 
 ## 运行中调整占用
 
@@ -135,15 +164,60 @@ if (ticket) {
 }
 ```
 
-**整批准入**：对每个额度名分别计算 `净增量 = 批内新用量之和 - 批内原用量之和`。仅净增量为正时，才要求它不超过调整前的 `limit - used`。降额后即使已超限，仍允许净减或等量转交，批内先写接收方也可以。
+**整批准入**：对每个额度名分别计算 `净增量 = 批内新用量之和 - 批内原用量之和`。只检查净增为正的池。降额后即使已超限，仍允许净减或等量转交，批内先写接收方也可以。
+
+`setUsage` 不入队，也不替宿主派发。使用统一准入时，先驱动 [`admit()`](#动态排队) 分配，再取余量。若未先分配，内核会为当前能获配的候选扣除竞争份额 `queued`，净增量须不超过 `limit - used - queued`。这是保守检查，不是实际记账；仅在 `auto` 且从未登记动态申请时沿用旧的纯余量检查。
 
 | 普通调用 | 结果与状态 |
 | --- | --- |
 | 所有申请满足 | `result.ok` 为 `true`。表有变化时只提交一份增量，`delta.change.kind` 为 `usage`，`delta.change.update` 只列变动项。全部同值时 `delta` 为 `null` |
-| 任一额度不足 | `result.ok` 为 `false`，`delta` 为 `null`，整批保持原状。`result.reasons` 按额度列出 `kind: 'quota'`、`name`、调整前的 `used`、`limit` 和整批净增量 `amount`（超出安全整数范围时为十进制字符串） |
+| 任一额度不足 | `result.ok` 为 `false`，`delta` 为 `null`，整批保持原状。`result.reasons` 按额度列出 `kind: 'quota'`、`name`、调整前的 `used`、`limit` 和整批净增量 `amount`（超出安全整数范围时为十进制字符串）；因竞争被拒时另有 `queued` |
 | 票据无效或重复、额度未定义、用量不是正安全整数 | 抛错，整批不变。票据副本、跨实例或已结算的票据都无效 |
 
 等量转交需要双方都在运行。要让待发项使用额度，先归还再由宿主选择；归还不为指定任务预留。余额不足时由宿主决定何时重试。见[降额后转交在途占用](../../workflows/README.md#降额后转交在途占用)。
+
+## 动态排队
+
+用 `queueUsage(ticket, target, requestId)` 提交完整目标。每张在途原票至多挂一份未决申请；在它结束前不能用 `setUsage` 改变原占用。宿主提供全图唯一的申请编号，检查 `result.status`：
+
+- `pending`：登记成功，尚未获配。即使余量足够也要再驱动准入。申请继承原任务的优先级，同级按申请登记次序与初次任务竞争，不按持票时间插队。
+- `exceeded` 或 `deadlock`：净增加的池中有目标总量超容量，或新申请造成资源互等。拒绝不产生增量，不登记编号，不改原占用。票据无效、编号重复、额度未知等输入错误则抛错。
+
+**宿主循环调用 `admit()`**。逐次处理并保存非空增量，直到 `delta === null`，再让立即调整使用余量。不为尚不能满足的申请积攒零散份额。
+
+| `delta.change.kind` | `result` 与宿主操作 |
+| --- | --- |
+| `running` | 新票据，派发初次任务 |
+| `granted` | 含 `requestId` 的申请记录。目标已记到原票，通知原执行继续；不再取票、扣减或派发 |
+| `initialExceeded` | `result` 为 `null`，但已停止 `ids` 中的待发项并传播阻断。处理后继续选择，不能据此退出循环 |
+
+```ts
+import { State } from './src/state.ts';
+
+const state = new State({ limits: { gpu: 1 } }, 'strict');
+state.add({ id: 'job' });
+const { result: ticket } = state.select();
+if (ticket) {
+  console.log(state.queueUsage(ticket, { gpu: 1 }, 'claim-1').result.status); // pending
+  console.log(state.select().result); // null：旧接口只发初次票据
+  const { result } = state.admit();
+  if (result && 'requestId' in result) console.log(result.status); // granted
+  state.settle(ticket); // 模拟原执行完成
+}
+```
+
+## 控制等待
+
+| 目的 | 操作与边界 |
+| --- | --- |
+| 查申请 | `queuedUsage(requestId)` 查已登记记录，`queuedUsages()` 列出全部。按任务 ID 用 `pendingUsage(id)` 查未决申请（含暂停）；`pendingUsageIds(name)` 返回要净增该池的**任务 ID** |
+| 暂停与恢复 | `pauseUsage(requestId)`、`resumeUsage(requestId)` 只切换申请的 `pending` 和 `paused`，原任务仍在运行。扩容不解除暂停。降额导致净增池的目标超限时，即使暂停也以 `exceeded` 结束，编号列在 `limit` 增量的 `exceeded` 中 |
+| 撤销与竞态 | 宿主计时或接收事件后调用 `cancelUsage(requestId)`。先提交撤销则为 `cancelled`，不释放原占用；已经获配则仍返回 `granted`。控制操作的 `result` 是申请记录，查无记录为 `null`。已知申请在登记前就撤销，用 `recordCancellation(ticket, target, requestId)` 直接记录撤销 |
+| 结算与清理 | 原票结算会撤销未决申请。清理终态任务时申请记录随之清理，已登记的编号退役，不能复用 |
+
+**诊断停滞**：对持有并等待的申请，内核模拟可独立完成者归还，再逐步消除能继续的等待者。仅出现环不等于死锁。用 `setResident(ticket, true)` 标识不能假定会自行释放的长期持有者；它不能登记动态等待，有未决申请时也不能切换此标记。
+
+`stalledUsages()` 的 `reason` 区分暂停（`paused`）、等待外部条件（`external`）、互等（`deadlock`）和受牵连的等待（`blocked`）。诊断只覆盖已声明的资源关系，不自动撤销旧申请或搜索联合交换。显式转交先解除相关等待，再用[批量调整](#运行中调整占用)。
 
 ## 单操作预演
 
@@ -171,7 +245,7 @@ console.log(state.eligible()); // []
 恢复和推演都建立新实例，保留已有在途执行的身份和占用。新实例有自己的票据。
 
 1. **保存**：`snapshot()` 返回可 JSON 往返的版本化数据。宿主保留该快照及其后连续的非空增量，另存外部请求对应的 `id` 和 `run`。`run` 是不透明字符串，应完整保存。
-2. **恢复**：`State.restore(snapshot, deltas?)` 接收 JSON 解析后的数据。省略增量时回到快照时点；提供时从该快照按顺序续接，不重跑策略或外部任务。恢复保留已记录的 `run`，重建索引、互斥和额度占用。
+2. **恢复**：`State.restore(snapshot, deltas?, initial?)` 接收 JSON 解析后的数据。省略增量时回到快照时点；提供时按顺序续接，不重跑策略或外部任务。保留已记录的 `run`、占用和申请状态，重建索引。默认沿用快照的 `initialCapacity`，缺省为 `"auto"`。第三个参数覆盖模式，例如宿主接管旧快照的[初次超限处理](#初次超限模式)时用 `State.restore(snapshot, [], "host")`。
 3. **核对回执**：确认外部结果对应同一次执行，再用 `ticket(id, run)` 取当前实例的在途票据，见[在途票据与恢复](#在途票据与恢复)。
 
 快照与增量的格式版本 `version` 均须为 `1`，与每次提交递增的 `revision` 分开。快照必须包含修订号 `revision`、状态身份 `identity` 和内容摘要 `checksum`。恢复时校验摘要，并按[快照校验规则](../../src/model.ts)检查引用、状态和执行身份。已执行任务要求的开关可以关闭，但必须存在于快照中；尚未执行的任务可以等待未定义的开关。

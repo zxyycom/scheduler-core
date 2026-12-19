@@ -1,8 +1,16 @@
 # 手动观察调度过程
 
-在仓库根目录用 Node 24 运行所选脚本，无需安装依赖。[触发与唤醒](#触发与唤醒)带断言。其余脚本按下文对照日志中的中间结果，正常退出只表示脚本跑完；每节末尾的“对照”是单独改变一个条件后的预期。
+在 `scheduler-core` 根目录用 Node 24 运行所选脚本，无需安装依赖。作为子模块使用时先进入内核目录。[组合与等待](#组合与等待)和[触发与唤醒](#触发与唤醒)带断言。其余脚本按下文对照日志中的中间结果，正常退出只表示脚本跑完；每节末尾的“对照”是单独改变一个条件后的预期。
 
 `State` 脚本用内存宿主模拟派发和回执，把取票视为发出。实际接入时，取票只确认内核已记为在途；上游受理、持久化和重启后的对账由宿主验证。见 [State 操作参考](../docs/resources/state.md)与[观察范围](../docs/decisions/261214-observe-host-workflows-on-demand.md)。
+
+## 组合与等待
+
+- [`node workflows/resources.ts`](resources.ts)：验证资源映射、汇合路径、循环、溢出与修订隔离。
+- [`node workflows/queue.ts`](queue.ts)：核对[初次超限模式](../docs/resources/state.md#初次超限模式)、初次与动态申请的优先级和同级次序、暂停撤销、预演与恢复。旧 `select()` 不越过可获配的动态队首；`admit()` 在原票上提交替换。
+- [`node workflows/waiting.ts`](waiting.ts)：对照能独立释放的持有者、长期占用、局部停滞和封闭互等。核对拒绝新申请不改变原票，降额后的停滞不自动撤销。
+
+读 `queue.ts` 的单池争用输出时，先对齐两组的获配顺序、`grants` 和最终占用，再看 `attempts`、`retries` 和候选检查数 `checks`。这里从初次取票后开始计数，`checks` 不代表所有操作的总成本。
 
 ## 触发与唤醒
 
@@ -34,7 +42,7 @@
 
 ## 调额与改锁
 
-`node workflows/admission.ts` 观察[默认选择如何跳过受阻的队首](admission.ts)。`large` 优先级高，需要两份 `submit`；`small` 只要一份。两项都要求开关 A 和互斥锁 `writer`。
+`node workflows/admission.ts` 观察[默认选择如何跳过受阻的队首](admission.ts)。脚本使用默认 `auto` 和旧接口 `select()`，没有登记动态申请，因此降至零后仍能等扩容。不要把下表的结果套到严格模式或宿主自行处理超限的场景。`large` 优先级高，需要两份 `submit`；`small` 只要一份。两项都要求开关 A 和互斥锁 `writer`。
 
 | 观察时点 | 预期结果 | 区分的行为 |
 | --- | --- | --- |

@@ -13,7 +13,8 @@
       "261214-return-state-deltas-to-host": "sha256:9a6a7ec09b5e48a81250e472ce6e84ef5ed142c1e9cd4b81e614bd041744b7da",
       "261214-share-sparse-relation-index": "sha256:3a93437c079df04f5fcec7d6a43d12550942ca06c0c3ccbe7e4cce8efc5847cf",
       "261215-adjust-running-usage": "sha256:f99e4b599c4681d770e3e02c13315501d615d12b52f0e10f2338cafab3038efd",
-      "261215-select-by-declared-constraints": "sha256:cdc8fd40c60212f12e95f759861645adc771e4c03dbe6f2cfd17d7b56b2a2f7c"
+      "261215-select-by-declared-constraints": "sha256:cdc8fd40c60212f12e95f759861645adc771e4c03dbe6f2cfd17d7b56b2a2f7c",
+      "261219-admit-queued-usage-alongside-starts": "sha256:ed534499b223ab5147c9c6524ae36630e3de715761a877d540592da92ec98cc3"
     },
     "metadata": "sha256:f072a7f67ac9bc191153034906027cabefa5e80bd40e104327b177a6bf9e0d0f"
   },
@@ -182,6 +183,23 @@
           "summary": "保留有序索引，移除按运行总数提前空选的分支"
         }
       ]
+    },
+    "261219-admit-queued-usage-alongside-starts": {
+      "name": "admit-queued-usage-alongside-starts",
+      "sourcePath": "261219-admit-queued-usage-alongside-starts.md",
+      "title": "让运行中的替换申请与初次任务共同竞争",
+      "status": "active",
+      "alignment": "aligned",
+      "createdAt": "2026-12-19T03:25:44Z",
+      "purpose": "让宿主按优先级分配稀缺资源，避免等待方反复争抢同一份余量",
+      "background": "仅通知有变化不能保证获配，分别维护两套选择顺序会让立即尝试绕过可获配的队首",
+      "decision": "同一就绪顺序内按原票净增加量选择动态申请，提交时原子替换，宿主驱动等待与退出",
+      "tags": [
+        "admission",
+        "scheduling",
+        "state"
+      ],
+      "relations": []
     }
   }
 }
