@@ -15,7 +15,7 @@
       "261215-adjust-running-usage": "sha256:3b98cb4af101e9cce565db5930b303d682abe39df412e3e92a847ba114b6f446",
       "261215-select-by-declared-constraints": "sha256:13af2958a83101848079629b42be6d067d8361ac368f30cdd88ad4b1fbbe7bab",
       "261219-admit-queued-usage-alongside-starts": "sha256:ad1f71261eb8527f6415c99d7be0520317bed86230e5a05e11252434ba7bcac1",
-      "261222-order-admission-by-topology": "sha256:dd9b1df4e41f7cfbec10b3f09cf47c1441f2b602b06a747b63e7f8205819d7c7"
+      "261222-order-admission-by-topology": "sha256:bffd37aa857ef1206b4590dc961150e2ce9386103bb74787050f90a8ae652329"
     },
     "metadata": "sha256:f072a7f67ac9bc191153034906027cabefa5e80bd40e104327b177a6bf9e0d0f"
   },

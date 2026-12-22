@@ -210,16 +210,17 @@ export function changedFields(task: Task, base: Definition): Readonly<Task> | nu
   return Object.keys(patch).length === 1 ? null : Object.freeze(patch);
 }
 
-export function readRef(input: unknown, path: string): QueueRef {
-  const raw = record(input, path);
+function readRef(input: unknown, path: string): QueueRef {
+  const raw = record(input, path, ["kind", "id", "run", "requestId"]);
   const id = name(raw.id, `${path}.id`);
   const { kind } = raw;
   if (kind === "start") {
-    record(raw, path, ["kind", "id"], true);
+    if ("run" in raw || "requestId" in raw) {
+      throw new TypeError(`${path}: run and requestId belong only to usage requests`);
+    }
     return Object.freeze({ kind, id });
   }
   if (kind !== "usage") throw new TypeError(`${path}.kind: expected start or usage`);
-  record(raw, path, ["kind", "id", "run", "requestId"], true);
   const run = readRun(raw.run, `${path}.run`);
   return Object.freeze({ kind, id, run, requestId: name(raw.requestId, `${path}.requestId`) });
 }

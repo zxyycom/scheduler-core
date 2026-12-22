@@ -4,7 +4,7 @@
 
 ## 从一次选择开始
 
-用 Node 24 在仓库根目录运行以下示例（保存为 `example.ts` 后执行 `node example.ts`），无需安装依赖。`publish` 虽然先声明，入队时仍排在前置任务 `prepare` 之后，等它成功才可派发。
+用 Node 24 在仓库根目录运行以下示例（保存为 `example.ts` 后执行 `node example.ts`），无需安装依赖。先声明 `publish`，再声明它依赖的 `prepare`，观察谁先入选。
 
 ```ts
 import { State } from './src/state.ts';
@@ -22,21 +22,22 @@ if (ticket) state.settle(ticket); // 模拟宿主收到成功结果
 console.log(state.eligible()); // ['publish']，等待宿主再次选择
 ```
 
-`admissionQueue()` 列出全部待准入申请，包括暂停和受阻项；`eligible()` 只列 `select()` 能选的初次任务。`select()` 返回票据时，内核已将任务记为在途，并按声明占用资源。宿主拿票派发，收到回执后用原票据结算。`select().result` 为 `null` 只表示本次没取到新票。
+`admissionQueue()` 列出尝试顺序，`eligible()` 只列此刻可选的初次任务。上例中 `publish` 已在队里，但要等 `prepare` 成功才会成为候选。
 
-上例只派发初次任务。要让运行项排队调整占用，先选[初次超限模式](docs/resources/state.md#初次超限模式)，用 [`admit()` 驱动混合队列](docs/resources/state.md#动态排队)。它还能在原票上获配，或只提交超限变更。内核不计时、不执行任务，也不替宿主确认释放。
+`select()` 返回票据时，内核已将任务记为在途，并按声明占用资源。宿主拿票派发，收到回执后用原票据结算。`select().result` 为 `null` 只表示本次没取到新票。
 
-**从数值优先级版升级**：先用旧版排空，另存旧状态。新版拒绝旧快照、旧增量和任务或补丁中的 `priority`，包括 `0`。在新实例按[队列位置](docs/resources/state.md#调整准入顺序)调整尝试次序；必须等待另一项成功或结束时，声明 `dependsOn` 或 `observes`。
+运行项也要排队调整占用时，先选[初次超限模式](docs/resources/state.md#初次超限模式)，再用 [`admit()` 驱动混合队列](docs/resources/state.md#动态排队)。每次检查返回的增量，区分新票、原票调额和初次超限。
 
 ## 接入与调试
 
 | 要做什么 | 入口 |
 | --- | --- |
-| 查询或移动初次与动态申请 | [拓扑队列](docs/resources/state.md#调整准入顺序) · [升级与恢复](docs/resources/state.md#快照与分支) |
+| 查询或移动初次与动态申请 | [调整准入顺序](docs/resources/state.md#调整准入顺序) |
 | 声明任务、调整前置或暂停一批任务 | [编辑任务图](docs/resources/state.md#编辑任务图) · [控制与清理](docs/resources/state.md#控制与清理) |
 | 定位受阻原因、限制并发或调整在途额度 | [查询与诊断](docs/resources/state.md#查询与诊断) · [准入与结算](docs/resources/state.md#准入与结算) · [运行中调整占用](docs/resources/state.md#运行中调整占用) |
 | 组合多个资源，或让在途项排队调整占用 | [组合换算](docs/resources/state.md#组合换算) · [动态排队](docs/resources/state.md#动态排队) · [控制等待](docs/resources/state.md#控制等待) |
-| 预演操作、保存变化或恢复在途任务 | [单操作预演](docs/resources/state.md#单操作预演) · [操作结果与状态增量](docs/resources/state.md#操作结果与状态增量) · [快照与分支](docs/resources/state.md#快照与分支) |
+| 预演操作或保存变化 | [单操作预演](docs/resources/state.md#单操作预演) · [操作结果与状态增量](docs/resources/state.md#操作结果与状态增量) |
+| 从数值优先级版升级或接回在途任务 | [快照格式与升级](docs/resources/state.md#快照与分支) · [在途票据与恢复](docs/resources/state.md#在途票据与恢复) · [暂缓交付](docs/resources/state.md#接收方还未接回时) |
 | 从时间、数值越界或命名事件产生新一轮工作 | [可选触发器](#可选触发器) · [时序工作流](workflows/README.md#触发与唤醒) |
 | 对照脚本观察候选、占用和回执 | [手动工作流](workflows/README.md) |
 
@@ -83,7 +84,6 @@ console.log(restored.next()); // 1_200_000，第 20 分钟
 | --- | --- |
 | 任务已发出，图和占用还能怎样变？ | [在线改图](docs/decisions/261214-rebuild-for-dynamic-graphs.md)与[宿主驱动、按声明调整占用](docs/decisions/261215-adjust-running-usage.md) |
 | 哪些变化可以保存，哪些只能在原实例提交？ | [状态增量与预演](docs/decisions/261214-return-state-deltas-to-host.md) |
-| 怎样从任务声明找到下一项？ | [关系反查](docs/decisions/261214-share-sparse-relation-index.md)、[拓扑队列与实时准入](docs/decisions/261222-order-admission-by-topology.md) |
-| 运行中的任务怎样排队申请资源？ | [初次派发与替换申请共同竞争](docs/resources/state.md#动态排队) |
+| 初次派发与在途调额怎样竞争？ | [关系反查](docs/decisions/261214-share-sparse-relation-index.md)、[拓扑队列与实时准入](docs/decisions/261222-order-admission-by-topology.md) |
 
 历史参考：[接口走查（8a788a4）](docs/resources/state-walkthrough.md) · [用本仓历史复跑准入实验](docs/resources/replay-admission.md)。

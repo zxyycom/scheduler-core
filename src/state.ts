@@ -33,7 +33,8 @@ type SingleUsage<P extends Mode> = [ticket: Ticket, uses: Uses, mode?: P];
 type BatchUsage<P extends Mode> = [requests: readonly UsageRequest[], mode?: P];
 type Pending<T> = { change: Change; publish: () => T };
 type Plan<T> = Pending<T> | { change: null; result: T };
-type Graph = Pick<Extract<Change, { kind: "graph" }>, "add" | "update" | "remove" | "move">;
+type GraphChange = Extract<Change, { kind: "graph" }>;
+type Graph = Pick<GraphChange, "add" | "update" | "remove" | "move">;
 
 function isUsageBatch(args: SingleUsage<Mode> | BatchUsage<Mode>): args is BatchUsage<Mode> {
   return Array.isArray(args[0]);
@@ -314,41 +315,45 @@ export class State {
 
   #checkRef(ref: QueueRef) {
     const request = this.#queue.pending(ref.id);
-    if (ref.kind === "start" ? request : !request || request.run !== ref.run || request.requestId !== ref.requestId) {
-      throw new Error(`Invalid admission request for ${ref.id}`);
+    if (ref.kind === "start") {
+      if (!request) return;
+    } else if (request?.run === ref.run && request.requestId === ref.requestId) {
+      return;
     }
+    throw new Error(`Invalid admission request for ${ref.id}`);
   }
 
-  #planOrder(
-    graph: Graph, changes: Map<string, Definition>, removed: Set<string>, blocked: string[],
-  ) {
+  #planOrder({ add, update, blocked, move }: GraphChange, changes: Map<string, Definition>, removed: Set<string>) {
     const excluded = new Set([...blocked, ...removed]);
     const start = (id: string) => this.#queue.pending(id) ? undefined : changes.get(id) ?? this.#entry(id).task;
-    const added = graph.add.map(task => task.id).filter(id => !excluded.has(id));
-    // A tail append, control, or patch that respects the current positions
-    // never enumerates the rest of the queue.
-    const repair = !graph.move.length && graph.update.some(patch => {
-      if (excluded.has(patch.id)) return false;
-      const position = this.#ready.position(patch.id)!;
-      return [...(patch.dependsOn ?? []), ...(patch.observes ?? [])].some(key =>
-        !excluded.has(key) && !this.#queue.pending(key) &&
-        (this.#ready.position(key) ?? (changes.has(key) ? Infinity : 0)) > position);
-    });
-    if (!graph.move.length && !repair) {
-      if (!added.length) return null;
-      const tail = topological(added, start);
-      return () => { for (const id of tail) this.#ready.append(id); };
-    }
+    const added = add.map(task => task.id).filter(id => !excluded.has(id));
+    const current = () => Array.from(this.#ready.ids()).filter(id => !excluded.has(id));
 
-    const current = Array.from(this.#ready.ids()).filter(id => !excluded.has(id));
-    if (!graph.move.length) {
-      const order = topological(current.concat(added), start);
+    if (move.length) {
+      const kept = current();
+      const order = relocate(kept.concat(topological(added, start)), move, ref => this.#checkRef(ref));
+      checkOrder(order, start);
+      if (!added.length && order.every((id, i) => kept[i] === id)) return null;
       return () => this.#ready.reorder(order);
     }
-    const order = relocate(current.concat(topological(added, start)), graph.move, ref => this.#checkRef(ref));
-    checkOrder(order, start);
-    if (!added.length && order.every((id, i) => current[i] === id)) return null;
-    return () => this.#ready.reorder(order);
+
+    // Only a changed edge to a later start can invalidate the existing prefix.
+    // Of the predecessors without a slot, only new additions need a position.
+    for (const patch of update) {
+      if ((!patch.dependsOn && !patch.observes) || excluded.has(patch.id)) continue;
+      const position = this.#ready.position(patch.id)!;
+      const later = (id: string) => {
+        if (excluded.has(id) || this.#queue.pending(id)) return false;
+        const at = this.#ready.position(id);
+        return at === undefined ? changes.has(id) : at > position;
+      };
+      if (!patch.dependsOn?.some(later) && !patch.observes?.some(later)) continue;
+      const order = topological(current().concat(added), start);
+      return () => this.#ready.reorder(order);
+    }
+    if (!added.length) return null;
+    const tail = topological(added, start);
+    return () => { for (const id of tail) this.#ready.append(id); };
   }
 
   #edit({ add, update, remove, move }: Graph): Plan<{ changed: string[]; removed: string[]; blocked: string[] }> {
@@ -415,15 +420,16 @@ export class State {
       }
     }
     const blocked = seeds.size ? this.#blocked([], seeds, { removed, replaced, incoming, orders }) : [];
-    const orderPlan = this.#planOrder({ add, update: patches, remove, move }, changes, removed, blocked);
-    if (!changes.size && !removed.size && !orderPlan) {
+    const change: GraphChange = {
+      kind: "graph", add: Object.freeze(add), update: Object.freeze(patches),
+      remove: Object.freeze(remove), blocked: Object.freeze(blocked), move: Object.freeze(move),
+    };
+    const publishOrder = this.#planOrder(change, changes, removed);
+    if (!changes.size && !removed.size && !publishOrder) {
       return { change: null, result: { changed: [...changed], removed: [], blocked: [] } };
     }
     return {
-      change: {
-        kind: "graph", add: Object.freeze(add), update: Object.freeze(patches),
-        remove: Object.freeze(remove), blocked: Object.freeze(blocked), move: Object.freeze(move),
-      },
+      change,
       publish: () => {
         this.#drop(removed);
         for (const [id, task] of changes) {
@@ -441,7 +447,7 @@ export class State {
           }
         }
         this.#finish([], blocked, refresh);
-        orderPlan?.();
+        publishOrder?.();
         for (const id of refresh) this.#ready.refresh(this.#entry(id));
         return { changed: [...changed], removed: [...removed], blocked: [...blocked] };
       },
@@ -722,8 +728,7 @@ export class State {
       if (entry.kind === "start") candidates.push(entry);
       else replacement = entry;
     }
-    // A legacy policy may choose between initial tasks, but cannot bypass
-    // a higher ranked replacement or accidentally start its ticket twice.
+    // A policy can choose among starts only up to the first eligible replacement.
     const starts = replacement ? candidates.filter(entry => rank(entry, replacement) < 0) : candidates;
     return starts.sort(rank).map(entry => entry.task.id);
   }
@@ -751,8 +756,12 @@ export class State {
     return first;
   }
 
-  // Legacy graphs may have declarations above the current limit. select()
-  // keeps their old wait-for-expansion behavior; unified admission ends them.
+  #firstStartId() {
+    const first = this.#first();
+    return first?.kind === "start" ? first.task.id : undefined;
+  }
+
+  // In auto mode select() can wait for expansion; admit() stops these starts.
   #expireInitial(): Plan<null> {
     if (!this.#overCapacity.size) return { change: null, result: null };
     const stop = this.#stopWaiting([...this.#overCapacity].sort(this.#byOrder));
@@ -782,29 +791,25 @@ export class State {
   select<P extends Mode = undefined>(policy?: Policy, mode?: P) {
     return this.#mutate(mode, (): Plan<Ticket | null> => {
       const empty = { change: null, result: null };
-      let selected: Entry;
       if (policy === undefined) {
-        const first = this.#first();
-        if (!first || first.kind === "usage") return empty;
-        selected = this.#entry(first.task.id);
-      } else {
-        const candidates = this.#eligible();
-        if (!candidates.length) return empty;
-        const id = policy(Object.freeze(candidates));
-        if (id === null) return empty;
-        if (!candidates.includes(id)) throw new RangeError("Policy must return an eligible ID or null");
-        selected = this.#entry(id);
+        const id = this.#firstStartId();
+        return id === undefined ? empty : this.#start(this.#entry(id));
       }
-      return this.#start(selected, { policy: policy !== undefined });
+      const candidates = this.#eligible();
+      if (!candidates.length) return empty;
+      const id = policy(Object.freeze(candidates));
+      if (id === null) return empty;
+      if (!candidates.includes(id)) throw new RangeError("Policy must return an eligible ID or null");
+      return this.#start(this.#entry(id), { policy: true });
     });
   }
 
-  #start(entry: Entry, options: { run?: string; policy?: boolean; deferred?: readonly string[] }): Plan<Ticket> {
+  #start(entry: Entry, options: { run?: string; policy?: true; deferred?: readonly string[] } = {}): Plan<Ticket> {
     const sequence = integer(this.#run + 1, "run", 1);
     const { run = `${sequence}:${crypto.randomUUID()}`, policy, deferred } = options;
     if (!run.startsWith(`${sequence}:`)) throw new Error(`Expected run ordinal ${sequence} for ${entry.task.id}`);
     return {
-      change: { kind: "running", id: entry.task.id, run, ...(policy && { policy: true as const }), ...(deferred && { deferred }) },
+      change: { kind: "running", id: entry.task.id, run, ...(policy && { policy }), ...(deferred && { deferred }) },
       publish: () => {
         this.#ready.leave(entry.task.id);
         this.#run = sequence;
@@ -1189,9 +1194,7 @@ export class State {
       case "running": {
         if (change.deferred) return this.#admit(change.deferred, change.run);
         const entry = this.#entry(change.id);
-        const first = this.#first();
-        const allowed = change.policy ? this.#eligible().includes(change.id)
-          : first?.kind === "start" && first.task.id === change.id;
+        const allowed = change.policy ? this.#eligible().includes(change.id) : this.#firstStartId() === change.id;
         if (!allowed) throw new Error(`${path}: ineligible run or invalid admission order for ${change.id}`);
         return this.#start(entry, change);
       }

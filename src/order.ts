@@ -42,35 +42,40 @@ export function relocate(ids: string[], moves: readonly QueueMove[], check: (ref
 // replacement is not its start and can be moved independently.
 type Start = (id: string) => Definition | undefined;
 
-export function checkOrder(ids: string[], start: Start) {
+function conflict(ids: string[], start: Start) {
   const unseen = new Set(ids);
   if (unseen.size !== ids.length) throw new Error("Duplicate admission queue entry");
   for (const id of ids) {
     const task = start(id);
     if (!task) continue;
     for (const key of [...task.dependsOn, ...task.observes]) {
-      if (unseen.has(key) && start(key)) throw new RangeError(`Admission order: ${id} must follow ${key}`);
+      if (unseen.has(key) && start(key)) return { id, predecessor: key };
     }
     unseen.delete(id);
   }
 }
 
+export function checkOrder(ids: string[], start: Start) {
+  const edge = conflict(ids, start);
+  if (edge) throw new RangeError(`Admission order: ${edge.id} must follow ${edge.predecessor}`);
+}
+
 // Kahn's algorithm with the original position as the tie-breaker. Edges
 // outside this group are already satisfied by the unchanged prefix.
 export function topological(ids: string[], start: Start) {
-  if (ids.length < 2) return ids;
+  // Most appends already satisfy their edges. Build the reverse graph only
+  // when the same check used for explicit moves finds a forward reference.
+  if (ids.length < 2 || !conflict(ids, start)) return ids;
   const positions = new Map(ids.map((id, i) => [id, i]));
   const children = new Map<number, number[]>();
   const remaining: number[] = [];
   const ready: number[] = [];
-  let conflict = false;
   for (const [i, id] of ids.entries()) {
     const task = start(id);
     let count = 0;
     if (task) for (const key of [...task.dependsOn, ...task.observes]) {
       const parent = positions.get(key);
       if (parent === undefined || !start(key)) continue;
-      if (parent > i) conflict = true;
       let group = children.get(parent);
       if (!group) children.set(parent, group = []);
       group.push(i);
@@ -79,7 +84,6 @@ export function topological(ids: string[], start: Start) {
     remaining.push(count);
     if (!count) ready.push(i);
   }
-  if (!conflict) return ids;
 
   const result: string[] = [];
   while (ready.length) {
@@ -98,7 +102,8 @@ export function topological(ids: string[], start: Start) {
       ready[i] = last;
     }
     for (const child of children.get(first) ?? []) {
-      if (--remaining[child]!) continue;
+      remaining[child] = remaining[child]! - 1;
+      if (remaining[child]) continue;
       let i = ready.length;
       while (i > 0) {
         const parent = Math.floor((i - 1) / 2);

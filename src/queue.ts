@@ -187,8 +187,8 @@ export class UsageQueue {
     return ids;
   }
 
-  #insert(id: string, uses: Uses) {
-    this.#ready.insert({ id, uses, requires: [], mutex: [] }, "usage");
+  #activate(id: string, uses: Uses) {
+    this.#ready.activate({ id, uses, requires: [], mutex: [] }, "usage");
   }
 
   register(row: Registration, need: Uses | undefined) {
@@ -210,7 +210,7 @@ export class UsageQueue {
       if (!bucket) this.#byQuota.set(key, bucket = new Set());
       bucket.add(id);
     }
-    if (status === "pending") this.#insert(id, need);
+    if (status === "pending") this.#activate(id, need);
   }
 
   transition(requestId: string, status: Exclude<QueuedUsage["status"], "deadlock">, statusAt: number) {
@@ -223,8 +223,8 @@ export class UsageQueue {
     const need = this.pendingNeed(row.request);
     if (waiting(status)) {
       this.#active.set(id, request);
-      if (status === "pending") this.#insert(id, need);
-      else this.#ready.remove(id);
+      if (status === "pending") this.#activate(id, need);
+      else this.#ready.deactivate(id);
     } else {
       this.#ready.leave(id);
       this.#active.delete(id);

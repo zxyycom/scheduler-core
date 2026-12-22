@@ -104,14 +104,17 @@ function readChange(value: unknown, path: string): Change {
     case "stopped": case "initialExceeded":
       fields("ids", "blocked");
       return { kind, ids: names(raw.ids, `${path}.ids`), blocked: names(raw.blocked, `${path}.blocked`) };
-    case "running":
-      fields("id", "run", ...("policy" in raw ? ["policy"] : "deferred" in raw ? ["deferred"] : []));
-      if ("policy" in raw && raw.policy !== true) throw new TypeError(`${path}.policy: expected true`);
-      return {
-        kind, id: name(raw.id, `${path}.id`), run: readRun(raw.run, `${path}.run`),
-        ...(raw.policy === true && { policy: true as const }),
-        ...("deferred" in raw && { deferred: names(raw.deferred, `${path}.deferred`) }),
-      };
+    case "running": {
+      const id = name(raw.id, `${path}.id`);
+      const run = readRun(raw.run, `${path}.run`);
+      if ("policy" in raw) {
+        fields("id", "run", "policy");
+        if (raw.policy !== true) throw new TypeError(`${path}.policy: expected true`);
+        return { kind, id, run, policy: true };
+      }
+      fields("id", "run", ...("deferred" in raw ? ["deferred"] : []));
+      return { kind, id, run, ...("deferred" in raw && { deferred: names(raw.deferred, `${path}.deferred`) }) };
+    }
     case "queued": case "granted": case "preCancelled":
       fields("requestId", "id", "run", "uses",
         ...(kind === "queued" && "position" in raw ? ["position"] : []),

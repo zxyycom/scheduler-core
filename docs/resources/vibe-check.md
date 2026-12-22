@@ -6,7 +6,7 @@
 
 `vibe-check` 在执行前验证并冻结计划，以便统一预算、预检依赖和确定取消边界（归档决策 `260805-use-static-check-task-plans-with-shared-scheduling`、`260815-execute-check-scopes-through-one-task-graph`）。
 
-在线追加时，重放选择可能让新移到队首的请求取代已经发出的任务。本库[保留已发出的执行，校验每组变更的最终图](../decisions/261214-rebuild-for-dynamic-graphs.md)。[改边走查](state-walkthrough.md#改边与批量控制)记录了同组前向引用获准、依赖与观察混合成环被拒的结果。
+在线追加或调整顺序时，宿主仍要按原票据接收已发出任务的回执。因此本库[保留已发出的执行，校验每组变更的最终图](../decisions/261214-rebuild-for-dynamic-graphs.md)。[改边走查](state-walkthrough.md#改边与批量控制)记录了同组前向引用获准、依赖与观察混合成环被拒的结果。
 
 ## 关系索引与共享条件
 
@@ -38,7 +38,7 @@
 ## 旧版约束的适用范围
 
 - **推演**：`260903-provide-immutable-admission-graph-state` 通过保留旧视图比较假设分支。旧版推演句柄不能控制真实执行。本库用 [`fork()`](state.md#快照与分支) 隔离分支。
-- **额度**：`260906-enforce-static-named-resource-capacities` 要求一次取得全部额度，静态申请超过总量时拒绝定义。本库允许登记超过当前上限的需求，[选择时才检查余额](state.md#准入与结算)。`vibe-check` 另设根并行上限；本库用任务声明的具名额度限制并发，选中后可[调整占用](state.md#运行中调整占用)。
+- **额度**：`260906-enforce-static-named-resource-capacities` 要求一次取得全部额度，静态申请超过总量时拒绝定义。本库按[初次超限模式](state.md#初次超限模式)处理超出容量的声明，派发时检查余量。`vibe-check` 另设根并行上限；本库用任务声明的具名额度限制并发，选中后可[调整占用](state.md#运行中调整占用)。
 - **策略**：`260903-adopt-invocation-scoped-custom-admission-strategy-authoring` 让策略表达偏好，旧宿主负责排空计划。判断本库能否补位时，先看策略实际收到的候选，再区分资源受限和[主动等待](../../workflows/README.md#等待还是补位)。
 
 ## 来源版本
