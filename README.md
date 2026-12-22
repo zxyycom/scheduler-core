@@ -4,7 +4,7 @@
 
 ## 从一次选择开始
 
-用 Node 24 在仓库根目录运行以下示例（保存为 `example.ts` 后执行 `node example.ts`），无需安装依赖。同一批任务中，`publish` 虽排在前面，仍要等 `prepare` 成功。
+用 Node 24 在仓库根目录运行以下示例（保存为 `example.ts` 后执行 `node example.ts`），无需安装依赖。`publish` 虽然先声明，入队时仍排在前置任务 `prepare` 之后，等它成功才可派发。
 
 ```ts
 import { State } from './src/state.ts';
@@ -15,20 +15,24 @@ state.edit({ add: [
   { id: 'prepare' },
 ] });
 
+console.log(state.admissionQueue().entries.map(row => row.id)); // ['prepare', 'publish']
 const { result: ticket } = state.select();
 console.log(ticket?.id); // 'prepare'
 if (ticket) state.settle(ticket); // 模拟宿主收到成功结果
 console.log(state.eligible()); // ['publish']，等待宿主再次选择
 ```
 
-`eligible()` 只列候选。`select()` 返回票据时，内核已将任务记为在途，并按声明占用资源。宿主拿票派发，收到回执后用原票据结算。`select().result` 为 `null` 只表示本次没取到新票。
+`admissionQueue()` 列出全部待准入申请，包括暂停和受阻项；`eligible()` 只列 `select()` 能选的初次任务。`select()` 返回票据时，内核已将任务记为在途，并按声明占用资源。宿主拿票派发，收到回执后用原票据结算。`select().result` 为 `null` 只表示本次没取到新票。
 
 上例只派发初次任务。要让运行项排队调整占用，先选[初次超限模式](docs/resources/state.md#初次超限模式)，用 [`admit()` 驱动混合队列](docs/resources/state.md#动态排队)。它还能在原票上获配，或只提交超限变更。内核不计时、不执行任务，也不替宿主确认释放。
+
+**从数值优先级版升级**：先用旧版排空，另存旧状态。新版拒绝旧快照、旧增量和任务或补丁中的 `priority`，包括 `0`。在新实例按[队列位置](docs/resources/state.md#调整准入顺序)调整尝试次序；必须等待另一项成功或结束时，声明 `dependsOn` 或 `observes`。
 
 ## 接入与调试
 
 | 要做什么 | 入口 |
 | --- | --- |
+| 查询或移动初次与动态申请 | [拓扑队列](docs/resources/state.md#调整准入顺序) · [升级与恢复](docs/resources/state.md#快照与分支) |
 | 声明任务、调整前置或暂停一批任务 | [编辑任务图](docs/resources/state.md#编辑任务图) · [控制与清理](docs/resources/state.md#控制与清理) |
 | 定位受阻原因、限制并发或调整在途额度 | [查询与诊断](docs/resources/state.md#查询与诊断) · [准入与结算](docs/resources/state.md#准入与结算) · [运行中调整占用](docs/resources/state.md#运行中调整占用) |
 | 组合多个资源，或让在途项排队调整占用 | [组合换算](docs/resources/state.md#组合换算) · [动态排队](docs/resources/state.md#动态排队) · [控制等待](docs/resources/state.md#控制等待) |
@@ -79,7 +83,7 @@ console.log(restored.next()); // 1_200_000，第 20 分钟
 | --- | --- |
 | 任务已发出，图和占用还能怎样变？ | [在线改图](docs/decisions/261214-rebuild-for-dynamic-graphs.md)与[宿主驱动、按声明调整占用](docs/decisions/261215-adjust-running-usage.md) |
 | 哪些变化可以保存，哪些只能在原实例提交？ | [状态增量与预演](docs/decisions/261214-return-state-deltas-to-host.md) |
-| 怎样从任务声明找到下一项？ | [关系反查](docs/decisions/261214-share-sparse-relation-index.md)、[就绪排序与实时准入](docs/decisions/261215-select-by-declared-constraints.md)、[受阻项的延迟复查](docs/decisions/261214-defer-blocked-candidates.md) |
-| 运行中的任务怎样排队申请资源？ | [初次派发与替换申请共同竞争](docs/decisions/261219-admit-queued-usage-alongside-starts.md) |
+| 怎样从任务声明找到下一项？ | [关系反查](docs/decisions/261214-share-sparse-relation-index.md)、[拓扑队列与实时准入](docs/decisions/261222-order-admission-by-topology.md) |
+| 运行中的任务怎样排队申请资源？ | [初次派发与替换申请共同竞争](docs/resources/state.md#动态排队) |
 
 历史参考：[接口走查（8a788a4）](docs/resources/state-walkthrough.md) · [用本仓历史复跑准入实验](docs/resources/replay-admission.md)。

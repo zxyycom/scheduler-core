@@ -5,25 +5,26 @@
   "metadata": {},
   "sourceRevision": {
     "entries": {
-      "261214-defer-blocked-candidates": "sha256:5670b3da465cf34499bb9edf83727af260a9422f7bbb76a81819f0d7cd2656f0",
+      "261214-defer-blocked-candidates": "sha256:dc6005480c26088507cbc4423f5f31b38c15f49010bc0ec9853494175a432b3d",
       "261214-derive-ordered-ready-index": "sha256:9ec0a05676bcbe7fb45098f375554f3a5fb97c05b0b29a469d4241b28a8eaf0a",
       "261214-keep-scheduling-in-passive-state": "sha256:59359f657e097fffa81901858f1a1db0b45448b1918b5c6561352989fbfe3378",
       "261214-observe-host-workflows-on-demand": "sha256:2651dc013c34cfcc5d34ec099776983ed7bdc5a5645a7ce232a8e65d35eaa758",
-      "261214-rebuild-for-dynamic-graphs": "sha256:e7e1452572722720b17f240b1334845c34a123ffd6358dbf1770f3bd983c005a",
+      "261214-rebuild-for-dynamic-graphs": "sha256:ad318e011d12d57749dfefe24135de71bbabf81eeea06fa5170aa64c325ca773",
       "261214-return-state-deltas-to-host": "sha256:9a6a7ec09b5e48a81250e472ce6e84ef5ed142c1e9cd4b81e614bd041744b7da",
-      "261214-share-sparse-relation-index": "sha256:3a93437c079df04f5fcec7d6a43d12550942ca06c0c3ccbe7e4cce8efc5847cf",
-      "261215-adjust-running-usage": "sha256:f99e4b599c4681d770e3e02c13315501d615d12b52f0e10f2338cafab3038efd",
-      "261215-select-by-declared-constraints": "sha256:cdc8fd40c60212f12e95f759861645adc771e4c03dbe6f2cfd17d7b56b2a2f7c",
-      "261219-admit-queued-usage-alongside-starts": "sha256:ed534499b223ab5147c9c6524ae36630e3de715761a877d540592da92ec98cc3"
+      "261214-share-sparse-relation-index": "sha256:6799eb57b665bcfed61edaee92ae16dda7de5b63926709a5f154b706cd5163c9",
+      "261215-adjust-running-usage": "sha256:3b98cb4af101e9cce565db5930b303d682abe39df412e3e92a847ba114b6f446",
+      "261215-select-by-declared-constraints": "sha256:13af2958a83101848079629b42be6d067d8361ac368f30cdd88ad4b1fbbe7bab",
+      "261219-admit-queued-usage-alongside-starts": "sha256:ad1f71261eb8527f6415c99d7be0520317bed86230e5a05e11252434ba7bcac1",
+      "261222-order-admission-by-topology": "sha256:dd9b1df4e41f7cfbec10b3f09cf47c1441f2b602b06a747b63e7f8205819d7c7"
     },
     "metadata": "sha256:f072a7f67ac9bc191153034906027cabefa5e80bd40e104327b177a6bf9e0d0f"
   },
   "entries": {
     "261214-defer-blocked-candidates": {
       "name": "defer-blocked-candidates",
-      "sourcePath": "261214-defer-blocked-candidates.md",
+      "sourcePath": "archive/261214-defer-blocked-candidates.md",
       "title": "按实际阻塞原因延迟复查就绪任务",
-      "status": "active",
+      "status": "archived",
       "alignment": "aligned",
       "createdAt": "2026-12-14T14:28:09Z",
       "purpose": "让连续选择跳过仍受阻的任务，保留可用项的优先顺序。",
@@ -163,9 +164,9 @@
     },
     "261215-select-by-declared-constraints": {
       "name": "select-by-declared-constraints",
-      "sourcePath": "261215-select-by-declared-constraints.md",
+      "sourcePath": "archive/261215-select-by-declared-constraints.md",
       "title": "就绪排序与准入仅依据任务声明的约束",
-      "status": "active",
+      "status": "archived",
       "alignment": "aligned",
       "createdAt": "2026-12-15T07:00:42Z",
       "purpose": "按稳定顺序选择实际可派发的任务，让无关工作在某项额度满载时继续。",
@@ -186,9 +187,9 @@
     },
     "261219-admit-queued-usage-alongside-starts": {
       "name": "admit-queued-usage-alongside-starts",
-      "sourcePath": "261219-admit-queued-usage-alongside-starts.md",
+      "sourcePath": "archive/261219-admit-queued-usage-alongside-starts.md",
       "title": "让运行中的替换申请与初次任务共同竞争",
-      "status": "active",
+      "status": "archived",
       "alignment": "aligned",
       "createdAt": "2026-12-19T03:25:44Z",
       "purpose": "让宿主按优先级分配稀缺资源，避免等待方反复争抢同一份余量",
@@ -200,6 +201,39 @@
         "state"
       ],
       "relations": []
+    },
+    "261222-order-admission-by-topology": {
+      "name": "order-admission-by-topology",
+      "sourcePath": "261222-order-admission-by-topology.md",
+      "title": "从同一份可编辑拓扑队列准入初次与动态申请",
+      "status": "active",
+      "alignment": "aligned",
+      "createdAt": "2026-12-22T08:07:34Z",
+      "purpose": "让宿主能调整可交换的位置而不改变执行事实、依赖和占用",
+      "background": "按任务属性重排会覆盖人工决定，以控制命令绕开队首又改变了原本无关的状态",
+      "decision": "显式维护待准入请求的合法顺序，按实时约束选择可获配项，索引和恢复沿用同一顺序",
+      "tags": [
+        "admission",
+        "dynamic-graph",
+        "scheduling"
+      ],
+      "relations": [
+        {
+          "type": "归并",
+          "target": "261215-select-by-declared-constraints",
+          "summary": "保留实时准入，以拓扑队列取代数值排序"
+        },
+        {
+          "type": "归并",
+          "target": "261219-admit-queued-usage-alongside-starts",
+          "summary": "混合请求沿用净增量，登记后可显式移动"
+        },
+        {
+          "type": "归并",
+          "target": "261214-defer-blocked-candidates",
+          "summary": "保留延迟复查，索引以调整后的队列为准"
+        }
+      ]
     }
   }
 }

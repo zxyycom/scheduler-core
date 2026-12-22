@@ -46,6 +46,12 @@ export class UsageQueue {
   pending(id: string) { return this.#active.get(id) ?? null; }
   increasing(name: string): Iterable<string> { return this.#byQuota.get(name) ?? []; }
 
+  // Holdings cannot change while waiting. With no holdings the whole
+  // target is the increase, so only holders need a separate entry.
+  pendingNeed(request: QueuedUsage) {
+    return this.#holders.get(request.id) ?? request.uses;
+  }
+
   #held(id: string) { return this.#tasks.get(id)!.task.uses; }
 
   #account(totals: Map<string, number>, id: string, sign: 1 | -1 = 1) {
@@ -181,10 +187,8 @@ export class UsageQueue {
     return ids;
   }
 
-  #insert({ order, queuedAt, request }: Registration, uses: Uses) {
-    const { id } = request;
-    const { priority } = this.#tasks.get(id)!.task;
-    this.#ready.insert({ order, queuedAt, task: { id, priority, uses, requires: [], mutex: [] } });
+  #insert(id: string, uses: Uses) {
+    this.#ready.insert({ id, uses, requires: [], mutex: [] }, "usage");
   }
 
   register(row: Registration, need: Uses | undefined) {
@@ -206,22 +210,23 @@ export class UsageQueue {
       if (!bucket) this.#byQuota.set(key, bucket = new Set());
       bucket.add(id);
     }
-    if (status === "pending") this.#insert(row, need);
+    if (status === "pending") this.#insert(id, need);
   }
 
   transition(requestId: string, status: Exclude<QueuedUsage["status"], "deadlock">, statusAt: number) {
     const row = this.#history.get(requestId)!;
-    const { id, uses } = row.request;
+    const { id } = row.request;
     const request = Object.freeze({ ...row.request, status });
     const updated = { ...row, request, statusAt };
     this.#history.set(requestId, updated);
     if (status === "granted") this.#lastGrant.set(id, requestId);
-    if (row.request.status === "pending") this.#ready.remove(id);
-    const need = this.#holders.get(id) ?? uses;
+    const need = this.pendingNeed(row.request);
     if (waiting(status)) {
       this.#active.set(id, request);
-      if (status === "pending") this.#insert(updated, need);
+      if (status === "pending") this.#insert(id, need);
+      else this.#ready.remove(id);
     } else {
+      this.#ready.leave(id);
       this.#active.delete(id);
       if (this.#holders.delete(id)) this.#account(this.#waitingUnits, id, -1);
       for (const key of Object.keys(need)) {
@@ -255,7 +260,7 @@ export class UsageQueue {
     return { requests: [...this.#history.values()], retired: [...this.#retired], residents: [...this.residents] };
   }
 
-  restore(data: QueueData, issued: number, revision: number) {
+  restore(data: QueueData, revision: number) {
     this.#retired = new Set(data.retired);
     if (this.#retired.size !== data.retired.length) throw new Error("Duplicate retired usage request");
     for (const id of data.residents) {
@@ -264,7 +269,7 @@ export class UsageQueue {
       }
       this.residents.add(id);
     }
-    let lastTime = 0, lastOrder = 0;
+    let lastTime = 0;
     const lastChange = new Map<string, number>();
     // A limit cut or batch replacement can affect multiple tickets in one
     // revision. Registrations, grants and individual controls cannot share it.
@@ -278,22 +283,18 @@ export class UsageQueue {
       occupied.set(time, kind);
     }
     for (const row of data.requests) {
-      const { request, order, queuedAt, statusAt, replacedAt } = row;
+      const { request, queuedAt, statusAt: changed, replacedAt } = row;
       const { id, requestId, run, status, uses } = request;
       const entry = this.#tasks.get(id);
-      // Older snapshots kept registration time only. Even then, a grant
-      // cannot share the registration revision or follow a later request.
       const earliest = queuedAt + (status === "pending" || status === "cancelled" ? 0 : 1);
-      const changed = statusAt ?? earliest;
       if (!entry || entry.run !== run || this.#active.has(id) ||
           this.#history.has(requestId) || this.#retired.has(requestId) ||
           queuedAt <= lastTime || queuedAt <= (lastChange.get(id) ?? 0) ||
           changed < earliest || changed > revision ||
-          (status === "pending" && statusAt === queuedAt + 1) ||
+          (status === "pending" && changed === queuedAt + 1) ||
           (status === "granted" && entry.status !== "running" && changed >= revision) ||
           (replacedAt && (status !== "granted" || replacedAt <= changed || replacedAt > revision ||
             (entry.status !== "running" && replacedAt === revision))) ||
-          order < lastOrder || order < entry.order || order > issued ||
           Object.keys(uses).some(key => !this.#pools.has(key))) {
         throw new Error(`Invalid usage request ${requestId}`);
       }
@@ -306,8 +307,8 @@ export class UsageQueue {
         throw new Error(`Invalid usage request ${requestId}: overlapping replacement`);
       }
       reserve(requestId, queuedAt);
-      if (statusAt && statusAt !== queuedAt) {
-        reserve(requestId, statusAt, status === "exceeded" ? "exceeded" : "exclusive");
+      if (changed !== queuedAt) {
+        reserve(requestId, changed, status === "exceeded" ? "exceeded" : "exclusive");
       }
       if (replacedAt) reserve(requestId, replacedAt, "usage");
       lastChange.set(id, changed);
@@ -322,7 +323,6 @@ export class UsageQueue {
         }
       }
       lastTime = queuedAt;
-      lastOrder = order;
       this.register(row, need);
     }
     for (const [id, key] of this.#lastGrant) {

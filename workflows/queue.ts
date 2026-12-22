@@ -2,18 +2,173 @@ import assert from "node:assert/strict";
 import { State, type Ticket, type Uses } from "../src/state.ts";
 import { checkpoint, deltaFor } from "../src/delta.ts";
 
-function start(state: State, id: string, uses: Uses = {}, priority = 0) {
-  state.add({ id, uses, priority });
+function start(state: State, id: string, uses: Uses = {}) {
+  state.add({ id, uses });
   const ticket = state.select().result;
   assert(ticket && ticket.id === id);
   return ticket;
+}
+
+const initial = (id: string) => ({ kind: "start" as const, id });
+const usage = (ticket: Ticket, requestId: string) => ({ kind: "usage" as const, ...ticket, requestId });
+const order = (state: State) => state.admissionQueue().entries.map(row => row.id);
+
+// A forward reference, a closed gate and a pause must all keep their places.
+// Edges and moves are one transaction, checked against the final graph.
+{
+  const s = new State();
+  const old = { id: "publish", priority: 0 };
+  assert.throws(() => s.add(old), /priority/);
+  const base = s.snapshot();
+  const add = s.edit({ add: [
+    { id: "publish", dependsOn: ["prepare"] }, { id: "free" },
+    { id: "observer", observes: ["prepare"] }, { id: "prepare", requires: ["gate"] },
+  ] });
+  assert.throws(() => s.edit({ update: [old] }), /priority/);
+  assert.throws(() => State.restore({ ...base, version: 1 }), /snapshot.version/);
+  assert.throws(() => State.restore(base, [{ ...add.delta, version: 1 }]), /version/);
+  const pause = s.pause(["observer"]);
+  const { entries, revision } = s.admissionQueue();
+  assert.deepEqual(entries.map(row => [row.id, row.reasons.map(r => r.kind)]), [
+    ["free", []], ["prepare", ["condition"]], ["publish", ["dependsOn"]], ["observer", ["status", "observes"]],
+  ]);
+  const saved = s.snapshot();
+  const move = [{ target: initial("publish"), before: initial("prepare") }];
+  assert.throws(() => s.edit({ revision, move }), /must follow/);
+  assert.throws(() => s.edit({ revision, move, update: [{ id: "prepare", observes: ["publish"] }] }), /cycle/);
+  assert.throws(() => s.edit({ revision, remove: ["free"], move: [
+    { target: initial("prepare"), after: initial("free") },
+  ] }), /Not in admission/);
+  const edit = { revision, move, update: [
+    { id: "publish", dependsOn: [] }, { id: "prepare", observes: ["publish"] },
+  ] };
+  assert.throws(() => s.edit({ ...edit, revision: revision - 1 }), /revision/);
+  const change = s.edit(edit, { preview: true })!;
+  const stale = s.admit({ preview: true })!;
+  assert.deepEqual(s.snapshot(), saved);
+  const commit = s.apply(change);
+  assert.equal(s.revision, revision + 1);
+  assert.throws(() => s.apply(change), /unused preview/);
+  assert.throws(() => s.apply(stale), /unused preview/);
+  assert.deepEqual(order(s), ["free", "publish", "prepare", "observer"]);
+  assert.equal(s.edit({ revision: s.revision, move }).delta, null);
+  const edge = s.edit({ update: [{ id: "free", dependsOn: ["prepare"] }] });
+  assert.deepEqual(order(s), ["publish", "prepare", "free", "observer"]);
+  const addAt = s.edit({ add: [{ id: "new" }], revision: s.revision, move: [
+    { target: initial("new"), after: initial("prepare") },
+  ] });
+  const copy = State.restore(base, [add, pause, commit, edge, addAt].map(step => step.delta));
+  const replayed = copy.snapshot();
+  assert.deepEqual(replayed, s.snapshot());
+  assert.deepEqual(order(copy), ["publish", "prepare", "new", "free", "observer"]);
+  const bad = copy.snapshot();
+  bad.admission.reverse();
+  assert.throws(() => State.restore(checkpoint(bad, bad.revision, bad.identity)), /must follow/);
+  const selected = copy.admit();
+  assert.equal(selected.result?.id, "publish");
+  assert.equal(copy.admit().result?.id, "new"); // gated head allows backfill
+  assert.equal(copy.admit().result, null);
+  const forged = deltaFor(replayed.revision, replayed.identity, { kind: "running", id: "new", run: selected.result!.run }, false);
+  assert.throws(() => State.restore(replayed, [forged]), /admission order/);
+  const chosen = s.select(ids => ids.at(-1)!);
+  assert.equal(chosen.result?.id, "new");
+  assert.deepEqual(State.restore(replayed, [chosen.delta]).snapshot(), s.snapshot());
+}
+
+// A new application needs both the original execution and its own number.
+// A cancelled application cannot be used as an anchor once its owner requeues.
+{
+  const s = new State({ limits: { gpu: 2 } });
+  const ticket = start(s, "worker", { gpu: 1 });
+  const other = start(s, "other");
+  s.add({ id: "job", uses: { gpu: 1 } });
+  assert.equal(s.setUsage(other, { gpu: 1 }).result.ok, false);
+  const base = s.snapshot();
+  const first = s.queueUsage(ticket, { gpu: 2 }, { requestId: "one", before: initial("job"), revision: s.revision });
+  assert.deepEqual(order(s), ["worker", "job"]);
+  const cancel = s.cancelUsage("one");
+  const next = s.queueUsage(ticket, { gpu: 2 }, "two");
+  const saved = s.snapshot();
+  assert.deepEqual(order(s), ["job", "worker"]);
+  for (const target of [usage(ticket, "one"), { ...usage(ticket, "two"), run: other.run }, initial("worker")]) {
+    assert.throws(() => s.edit({ revision: s.revision, move: [{ target, before: initial("job") }] }), /Invalid admission/);
+  }
+  assert.throws(() => s.queueUsage(other, { gpu: 1 }, {
+    requestId: "third", revision: s.revision, before: usage(ticket, "one"),
+  }), /Invalid admission/);
+  assert.deepEqual(s.snapshot(), saved);
+  const paused = s.pauseUsage("two");
+  const moved = s.edit({ revision: s.revision, move: [{ target: usage(ticket, "two"), before: initial("job") }] });
+  assert.deepEqual(s.admissionQueue().entries[0], {
+    ...usage(ticket, "two"), status: "paused", reasons: [{ kind: "status", status: "paused" }],
+  });
+  assert.equal(s.ticket(ticket.id, ticket.run), ticket);
+  assert.equal(s.usage().quotas.gpu.used, 1);
+  const copy = State.restore(base, [first, cancel, next, paused, moved].map(step => step.delta));
+  assert.deepEqual(copy.snapshot(), s.snapshot());
+  const job = copy.admit().result!;
+  assert.equal(job.id, "job");
+  assert.deepEqual(copy.admissionQueue().entries[0].reasons.at(-1), {
+    kind: "quota", name: "gpu", amount: 1, used: 2, limit: 2,
+  });
+  copy.resumeUsage("two");
+  assert.equal(copy.admit().result, null);
+  copy.settle(copy.ticket(job.id, job.run)!);
+  assert.equal(copy.admit().result?.run, ticket.run);
+  const recovered = State.restore(copy.snapshot());
+  const original = recovered.ticket(ticket.id, ticket.run)!;
+  assert.equal(recovered.settle(original).result, true);
+  assert.equal(recovered.settle(original).result, false);
+  assert.equal(recovered.usage().quotas.gpu.used, 0);
+  saved.admission[1] = usage(ticket, "one");
+  assert.throws(() => State.restore(checkpoint(saved, saved.revision, saved.identity)), /Invalid admission/);
+}
+
+// Reconnecting a ticket is not the same as receiving its usage result.
+// Protect only an affordable positive difference; do not grant it early.
+{
+  const s = new State({ limits: { gpu: 3, cpu: 1 } });
+  const owner = start(s, "owner", { gpu: 1 });
+  const spare = start(s, "spare");
+  const immediate = start(s, "immediate");
+  s.queueUsage(owner, { gpu: 2 }, "returning");
+  s.add({ id: "large", uses: { gpu: 2 } });
+  s.queueUsage(spare, { gpu: 1 }, "small");
+  s.add({ id: "independent", uses: { cpu: 1 } });
+  const deferred = ["returning"];
+  const saved = s.snapshot();
+  const { entries } = s.admissionQueue(deferred);
+  assert.deepEqual(entries.map(row => [row.id, row.reasons.map(r => r.kind)]), [
+    ["owner", ["delivery"]], ["large", ["quota"]], ["spare", []], ["independent", []],
+  ]);
+  assert.deepEqual(entries[1].reasons[0], { kind: "quota", name: "gpu", amount: 2, used: 1, limit: 3, queued: 1 });
+  const preview = s.admit({ preview: true }, deferred)!;
+  assert.deepEqual(s.snapshot(), saved);
+  assert.partialDeepStrictEqual(s.admit({ preview: true })?.change, { kind: "granted", requestId: "returning" });
+  const small = s.apply(preview);
+  assert.equal(small.result?.id, "spare");
+  const cpu = s.admit(undefined, deferred);
+  assert.equal(cpu.result?.id, "independent");
+  assert.equal(s.admit(undefined, deferred).delta, null);
+  assert.equal(s.pendingUsage(owner.id)?.status, "pending");
+  assert.equal(s.usage().quotas.gpu.used, 2);
+  assert.equal(s.setUsage(immediate, { gpu: 1 }).result.ok, false);
+  const restored = State.restore(saved, [small.delta, cpu.delta]);
+  assert.deepEqual(restored.snapshot(), s.snapshot());
+  assert.equal(restored.admit().result?.run, owner.run);
+  assert.equal(restored.usage().quotas.gpu.used, 3);
+  assert.equal(s.cancelUsage("returning").result?.status, "cancelled");
+  assert.throws(() => s.admit(undefined, deferred), /Invalid deferred/);
+  assert.equal(s.usage().quotas.gpu.used, 2);
+  s.settle(spare);
+  assert.equal(s.admit().result?.id, "large");
 }
 
 // A caller using only legacy entry points cannot steal a ready replacement.
 // Other pools, reductions and genuinely spare units remain immediately usable.
 {
   const s = new State({ limits: { gpu: 2, cpu: 1 } });
-  const a = start(s, "a", {}, 5);
+  const a = start(s, "a");
   const b = start(s, "b");
   s.queueUsage(a, { gpu: 1 }, "A");
   assert.equal(s.select().result, null);
@@ -95,7 +250,7 @@ function start(state: State, id: string, uses: Uses = {}, priority = 0) {
 // a recorded grant actually replaced the holdings.
 {
   const s = new State({ limits: { gpu: 1 } });
-  const a = start(s, "a", {}, 2);
+  const a = start(s, "a");
   const b = start(s, "b");
   const uses = { gpu: 1 };
   s.queueUsage(a, uses, "A");
@@ -128,13 +283,15 @@ function start(state: State, id: string, uses: Uses = {}, priority = 0) {
   const s = new State({ limits: { gpu: 1, cpu: 1 } });
   const a = start(s, "a", { cpu: 1 });
   const b = start(s, "b");
-  const fast = start(s, "fast", {}, 2);
+  const fast = start(s, "fast");
   const uses = { gpu: 1 };
   s.add({ id: "first", uses });
   s.queueUsage(b, uses, "B");
   s.queueUsage(a, uses, "A");
   s.add({ id: "last", uses });
   s.queueUsage(fast, uses, "F");
+  assert.deepEqual(order(s), ["first", "b", "a", "last", "fast"]);
+  s.edit({ revision: s.revision, move: [{ target: usage(fast, "F"), before: initial("first") }] });
   s.pauseUsage("B");
   const snapshot = s.snapshot();
   const restored = State.restore(JSON.parse(JSON.stringify(snapshot)));
@@ -252,7 +409,7 @@ function start(state: State, id: string, uses: Uses = {}, priority = 0) {
 
 // Model the same release schedule with notify-all retries and one explicit
 // registration per ticket. The initial holder blocks every first attempt.
-function compete(size: number, queued: boolean) {
+function compete(size: number, queued: boolean, reverse = false) {
   const s = new State({ limits: { gpu: 1 } });
   const gpu = { gpu: 1 };
   let holder = start(s, "holder", gpu);
@@ -267,6 +424,14 @@ function compete(size: number, queued: boolean) {
     }
     assert.equal(s.pendingUsageCount, size);
     assert.equal(s.admit().result, null);
+    if (reverse) {
+      // All contenders have been parked on the same exhausted pool.
+      const revision = s.revision;
+      const refs = tickets.map(t => usage(t, t.id));
+      s.edit({ revision, move: refs.slice(1).map((target, i) => ({ target, before: refs[i] })) });
+      assert.equal(s.revision, revision + 1);
+      tickets.reverse();
+    }
   } else {
     for (const ticket of tickets) {
       attempts++;
@@ -301,6 +466,10 @@ for (const size of [32, 128, 256]) {
   const retry = compete(size, false);
   const queued = compete(size, true);
   assert.equal(retry.retries, size * (size + 1) / 2, "notify-all retries every remaining ticket");
-  assert(queued.checks >= size && queued.checks <= 4 * size, "count grants without re-probing every waiter");
-  console.log({ size, retry, queued });
+  const reverse = compete(size, true, true);
+  for (const { retries, checks } of [queued, reverse]) {
+    assert.equal(retries, 0);
+    assert(checks >= size && checks <= 4 * size, "count grants without re-probing every waiter");
+  }
+  console.log({ size, retry, queued, reverse });
 }

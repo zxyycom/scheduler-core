@@ -26,20 +26,19 @@
 
 | 字段 | 含义 |
 | --- | --- |
-| `priority` | 安全整数，默认 `0`。较大值优先，同级按首次加入顺序 |
 | `dependsOn` | 任务 ID 数组，全部成功才可选。任一失败、停止或被阻断，待发下游转为 `blocked`，沿依赖继续传播 |
 | `observes` | 任务 ID 数组，只等全部结束，不要求成功 |
 | `requires` | 共享开关名数组，全部开启才可选。未定义的开关视为关闭 |
 | `mutex` | 互斥名数组，同名只能有一个在途持有者 |
 | `uses` | 已定义的额度名到正安全整数的映射，默认 `{}`。待发时是初始需求，运行时是[当前占用](#运行中调整占用) |
 
-`edit({ add, update, remove })` 的三个列表均可省略。`add` 传新任务，`update` 传带 `id` 的字段补丁，`remove` 传 ID。只可更新或移除待发项。改优先级保留原加入顺序。
+`edit({ add, update, remove, move, revision })` 的列表均可省略。`add` 传新任务，`update` 传带 `id` 的字段补丁，`remove` 传 ID。只可更新或移除待发项。要同时指定位置，加上[移动操作和修订](#调整准入顺序)。
 
 更新时，省略字段表示保留原值。数组和额度表整体替换，清空分别传 `[]` 和 `{}`。补丁中显式传 `undefined` 会使整批失败，错误指出字段路径，如 `edit.update[0].requires`。
 
 单项追加只能引用已登记的任务。同组允许前向引用，按整组变更后的图校验，合并依赖与观察两类边查环。重复或冲突的 ID、悬空引用、环、未知额度或不允许编辑的状态会使整组抛错，原图和占用不变。
 
-以下示例一次替换前置、提高优先级并移除旧前置：
+以下示例一次替换前置并移除旧前置：
 
 ```ts
 import { State } from './src/state.ts';
@@ -49,7 +48,7 @@ state.add({ id: 'old' });
 state.add({ id: 'job', dependsOn: ['old'] });
 const { result } = state.edit({
   add: [{ id: 'new' }],
-  update: [{ id: 'job', dependsOn: ['new'], priority: 2 }],
+  update: [{ id: 'job', dependsOn: ['new'] }],
   remove: ['old'],
 });
 console.log(result.removed); // ['old']
@@ -60,6 +59,37 @@ console.log(state.eligible()); // ['new']
 `add` 和 `edit` 返回的 `result` 中，`changed` 列出 `add` 和 `update` 指定的 ID（含同值更新），`removed` 列出移除项，`blocked` 列出本次阻断项。判断是否实际改图看 `delta`。
 
 换入已失败的前置是合法编辑：依赖它的待发项立即转为 `blocked`，只观察它结束则这条关系已满足。同一前置向多个直接下游传播阻断时，按下游的加入顺序处理。
+
+## 调整准入顺序
+
+`admissionQueue()` 返回 `{ revision, entries }`，按尝试顺序列出初次请求和运行中未决的调额。它包含暂停和受阻项，不列已获配的执行本身。`status`（`pending` 或 `paused`）和 `reasons` 说明申请当前能否获配，不是身份字段。初次申请查[任务约束](#查询与诊断)，动态申请只检查暂停和需要净增的额度。恢复时还可传入[暂时无法交付的申请号](#接收方还未接回时)。
+
+| 申请身份 | 移动时传入的字段 |
+| --- | --- |
+| 待发项 | `{ kind: "start", id }` |
+| 原票上的调额 | `{ kind: "usage", id, run, requestId }` |
+
+默认在队尾登记，同组前向引用按最终依赖和观察关系排列。移动时给 `edit` 传同一次查询的 `revision` 和 `move` 数组。每步指定 `target` 和 `before`、`after` 二者之一；目标和锚点都只传上表的身份字段，不能传带诊断字段的整行。下面在登记 C 时就将它放到 B 前面，保留 A → C 的成功依赖：
+
+```ts
+import { State } from './src/state.ts';
+
+const state = new State();
+state.edit({ add: [{ id: 'A' }, { id: 'B' }] });
+const { revision } = state.admissionQueue();
+const delta = state.edit({
+  revision,
+  add: [{ id: 'C', dependsOn: ['A'] }],
+  move: [{ target: { kind: 'start', id: 'C' }, before: { kind: 'start', id: 'B' } }],
+}, { preview: true });
+if (delta) state.apply(delta);
+console.log(state.admissionQueue().entries.map(row => row.id)); // A C B
+console.log(state.eligible()); // A B；C 还不能派发
+```
+
+- **只改图**：按最终依赖和观察关系调整到合法顺序。两类边只约束仍在队的初次申请；运行中前置的调额不是它的初次申请。
+- **显式移动**：按数组顺序执行，目标不能重复或以自身为锚点，未移动项相对次序不变。最后检查整个排列，不替调用方纠正冲突。将 C 移到仍待发的 A 前面、使用过期修订或引用已撤销的申请都使整组抛错，原状态不变。单纯移动后位置未变则返回 `delta: null`。
+- **获配和等待**：先尝试并不保证先完成。移动不抢占、不解除暂停、不预留额度。若 B 必须等 C 结束，给 B 增加 `observes: ['C']`。初次获配后，原位置退出队列；后来排队调额时按新申请定位。
 
 ## 控制与清理
 
@@ -77,8 +107,9 @@ console.log(state.eligible()); // ['new']
 
 | 要查什么 | 调用与结果 |
 | --- | --- |
-| 单项声明与执行 | `get(id)` 返回 `{ task, order, status, run }` 或 `null`。`run` 在未执行时为 `null` |
-| 谁引用某对象 | `query(filter)` 返回按优先级和加入顺序排列的 ID；`count(filter)` 统计同一批成员。省略筛选时包含仍在图中的所有任务，包括终态 |
+| 单项声明与执行 | `get(id)` 返回 `{ task, order, status, run }` 或 `null`。`order` 是登记序号，移动后不变；`run` 在未执行时为 `null` |
+| 完整尝试次序 | [`admissionQueue()`](#调整准入顺序) 返回当前修订和初次、动态申请的混合队列，不发票或记账 |
+| 谁引用某对象 | `query(filter)` 返回按任务登记顺序排列的 ID（不是准入队列）；`count(filter)` 统计同一批成员。省略筛选时包含仍在图中的所有任务，包括终态 |
 | 当前能选谁 | `eligible()` 返回可由 `select` 选择的初次任务 ID，不占用资源。有[动态排队](#动态排队)时只列排在首个可获配动态申请之前的候选 |
 | 哪条约束未满足 | `diagnose(id)` 返回原因数组，空数组表示该任务自身约束满足，不代表排在动态申请之前。未知 ID 抛错 |
 | 占用汇总 | `usage()` 返回在途数 `running`、各额度的 `quotas[name].used` 与 `limit`、互斥持有者 `mutex[name]` |
@@ -105,7 +136,7 @@ console.log(state.eligible()); // ['new']
 
 | 需要什么 | 调用与行为 |
 | --- | --- |
-| 只取初次票据 | `select()` 按优先级从高到低、同级按首次加入顺序选择。受阻项恢复后按原顺序竞争。若首个能获配的是动态申请则返回空结果 |
+| 只取初次票据 | `select()` 按[队列顺序](#调整准入顺序)选择。受阻项恢复后按原顺序竞争。若首个能获配的是动态申请则返回空结果 |
 | 自行选择或等待 | `select(policy)` 将 `eligible()` 所列的全部 ID 按相同顺序交给同步策略。策略从只读数组中选一个 ID 或返回 `null`。非法选择或重入修改当前实例会抛错 |
 | 同时处理初次和动态申请 | [`admit()`](#动态排队) 每次最多提交一次变更。检查 `delta` 和 `result`，不接收 `policy` |
 
@@ -123,10 +154,10 @@ console.log(state.eligible()); // ['new']
 | 模式 | 新增或修改初始需求、降低上限时 |
 | --- | --- |
 | `"strict"` | 新增或改出的超限需求使整次编辑抛错。降额时超限的待发项（含暂停项）转为 `stopped`；`limit` 增量的 `initialExceeded` 列出这些 ID，`blocked` 列出受阻下游。再扩容不复活 |
-| `"auto"`（默认） | 兼容只用 `select()` 的旧图：允许超限声明等扩容。登记过动态申请后，后续编辑和降额按严格模式处理。仅调用 `admit()` 不会永久切换模式 |
-| `"host"` | 宿主自行拒绝新超限需求、处理降额和旧单迁移。内核仍检查额度名和派发余量，不自动停止初次超限项 |
+| `"auto"`（默认） | 只用 `select()` 时，允许超限声明等扩容。登记过动态申请后，后续编辑和降额按严格模式处理。仅调用 `admit()` 不会永久切换模式 |
+| `"host"` | 宿主自行拒绝新超限需求、处理降额。内核仍检查额度名和派发余量，不自动停止初次超限项 |
 
-**从旧接口切换**：`auto` 下，待发项的超限记录会随快照保存。只扩容、不改需求，旧 `select()` 可以在条件满足后发票；若改用 `admit()`，它会先按记录停止这些待发项。要在统一准入下保留旧单等待，用 `host` 并由宿主处理迁移。各模式都保留已获配的在途票据，[动态申请的超限](#控制等待)另行处理。
+**同一格式下从 `select()` 切换到 `admit()`**：`auto` 下，待发项的超限记录会随快照保存。只扩容、不改需求，`select()` 可以在条件满足后发票；若改用 `admit()`，它会先按记录停止这些待发项。要在统一准入下保留它们等待，用 `host` 并由宿主处理。各模式都保留已获配的在途票据，[动态申请的超限](#控制等待)另行处理。模式选择不改变[快照格式要求](#快照与分支)。
 
 ## 组合换算
 
@@ -166,7 +197,7 @@ if (ticket) {
 
 **整批准入**：对每个额度名分别计算 `净增量 = 批内新用量之和 - 批内原用量之和`。只检查净增为正的池。降额后即使已超限，仍允许净减或等量转交，批内先写接收方也可以。
 
-`setUsage` 不入队，也不替宿主派发。使用统一准入时，先驱动 [`admit()`](#动态排队) 分配，再取余量。若未先分配，内核会为当前能获配的候选扣除竞争份额 `queued`，净增量须不超过 `limit - used - queued`。这是保守检查，不是实际记账；仅在 `auto` 且从未登记动态申请时沿用旧的纯余量检查。
+`setUsage` 不入队，也不替宿主派发。使用统一准入时，先驱动 [`admit()`](#动态排队) 分配，再取余量。若未先分配，内核会为当前能获配的候选扣除竞争份额 `queued`，净增量须不超过 `limit - used - queued`。这是保守检查，不是实际记账。
 
 | 普通调用 | 结果与状态 |
 | --- | --- |
@@ -178,9 +209,9 @@ if (ticket) {
 
 ## 动态排队
 
-用 `queueUsage(ticket, target, requestId)` 提交完整目标。每张在途原票至多挂一份未决申请；在它结束前不能用 `setUsage` 改变原占用。宿主提供全图唯一的申请编号，检查 `result.status`：
+用 `queueUsage(ticket, target, requestId)` 提交完整目标。需要指定位置时，第三个参数换成 `{ requestId, revision, before }` 或 `{ requestId, revision, after }`，锚点与[移动申请](#调整准入顺序)相同。每张在途原票至多挂一份未决申请；在它结束前不能用 `setUsage` 改变原占用。宿主提供全图唯一的申请编号，检查 `result.status`：
 
-- `pending`：登记成功，尚未获配。即使余量足够也要再驱动准入。申请继承原任务的优先级，同级按申请登记次序与初次任务竞争，不按持票时间插队。
+- `pending`：登记成功，尚未获配。即使余量足够也要再驱动准入。默认按本次登记顺序与初次任务竞争，不继承原票的位置。
 - `exceeded` 或 `deadlock`：净增加的池中有目标总量超容量，或新申请造成资源互等。拒绝不产生增量，不登记编号，不改原占用。票据无效、编号重复、额度未知等输入错误则抛错。
 
 **宿主循环调用 `admit()`**。逐次处理并保存非空增量，直到 `delta === null`，再让立即调整使用余量。不为尚不能满足的申请积攒零散份额。
@@ -199,12 +230,26 @@ state.add({ id: 'job' });
 const { result: ticket } = state.select();
 if (ticket) {
   console.log(state.queueUsage(ticket, { gpu: 1 }, 'claim-1').result.status); // pending
-  console.log(state.select().result); // null：旧接口只发初次票据
+  console.log(state.select().result); // null：select 只发初次票据
   const { result } = state.admit();
   if (result && 'requestId' in result) console.log(result.status); // granted
   state.settle(ticket); // 模拟原执行完成
 }
 ```
+
+### 接收方还未接回时
+
+恢复在途执行时，有的动态申请仍在队里，原执行却还不能接收获配结果。宿主把这些未决申请的 `requestId` 放入不重复的数组 `deferred`，查队和准入时传同一组：
+
+| 操作 | 调用 |
+| --- | --- |
+| 查顺序和受阻依据 | `state.admissionQueue(deferred)` |
+| 预演一次准入 | `state.admit({ preview: true }, deferred)` |
+| 直接准入一次 | `state.admit(undefined, deferred)` |
+
+只接受 `pending` 或 `paused` 的动态申请号。所列项的 `reasons` 增加 `{ kind: 'delivery' }`，不改变申请状态。只有按队列次序原本能获配的暂缓项，才为本次选择保留正净增量；后项因而受阻时，`quota` 原因中的 `queued` 表示这部分份额。它不计入 `used`，其他池或同池剩余份额仍可补位。
+
+暂缓只对本次调用有效。接收方就绪后不再传它的申请号；超时、撤销和真实暂停仍由宿主另行处理。成功补位时，`running` 或 `granted` 增量的 `deferred` 只记录本次选择实际跳过的可获配申请号，供重放核验，不是下次调用的输入清单。
 
 ## 控制等待
 
@@ -223,7 +268,7 @@ if (ticket) {
 
 预演直接返回 `Delta | null`，不改变任务图、占用、票据或 `revision`。非空预演的 `identity` 为 `null`，描述拟发生的变化；返回 `null` 表示没有变化可提交。连续试多步时用[分支](#快照与分支)。
 
-将 `{ preview: true }` 作为最后一个参数。默认选择用 `state.select(undefined, { preview: true })`，指定策略时用策略替换 `undefined`。结算用 `state.settle(ticket, ok, { preview: true })`。调整占用时用 `state.setUsage(ticket, uses, { preview: true })` 或 `state.setUsage(requests, { preview: true })`；余额不足与全部同值都返回 `null`，不提供拒绝原因。
+将 `{ preview: true }` 传给操作的 `mode` 参数。统一准入用 `state.admit({ preview: true })`，有[暂缓交付的申请](#接收方还未接回时)时再传第二个参数。默认选择用 `state.select(undefined, { preview: true })`，指定策略时用策略替换 `undefined`。结算用 `state.settle(ticket, ok, { preview: true })`。调整占用时用 `state.setUsage(ticket, uses, { preview: true })` 或 `state.setUsage(requests, { preview: true })`；余额不足与全部同值都返回 `null`，不提供拒绝原因。
 
 ```ts
 import { State } from './src/state.ts';
@@ -245,10 +290,12 @@ console.log(state.eligible()); // []
 恢复和推演都建立新实例，保留已有在途执行的身份和占用。新实例有自己的票据。
 
 1. **保存**：`snapshot()` 返回可 JSON 往返的版本化数据。宿主保留该快照及其后连续的非空增量，另存外部请求对应的 `id` 和 `run`。`run` 是不透明字符串，应完整保存。
-2. **恢复**：`State.restore(snapshot, deltas?, initial?)` 接收 JSON 解析后的数据。省略增量时回到快照时点；提供时按顺序续接，不重跑策略或外部任务。保留已记录的 `run`、占用和申请状态，重建索引。默认沿用快照的 `initialCapacity`，缺省为 `"auto"`。第三个参数覆盖模式，例如宿主接管旧快照的[初次超限处理](#初次超限模式)时用 `State.restore(snapshot, [], "host")`。
+2. **恢复**：`State.restore(snapshot, deltas?, initial?)` 接收 JSON 解析后的数据。省略增量时回到快照时点；提供时按顺序续接，不重跑策略或外部任务。保留已记录的队列次序、`run`、占用和申请状态，重建索引。默认沿用快照的 `initialCapacity`，缺省为 `"auto"`。第三个参数只覆盖[初次超限模式](#初次超限模式)，例如 `State.restore(snapshot, [], "host")`。
 3. **核对回执**：确认外部结果对应同一次执行，再用 `ticket(id, run)` 取当前实例的在途票据，见[在途票据与恢复](#在途票据与恢复)。
 
-快照与增量的格式版本 `version` 均须为 `1`，与每次提交递增的 `revision` 分开。快照必须包含修订号 `revision`、状态身份 `identity` 和内容摘要 `checksum`。恢复时校验摘要，并按[快照校验规则](../../src/model.ts)检查引用、状态和执行身份。已执行任务要求的开关可以关闭，但必须存在于快照中；尚未执行的任务可以等待未定义的开关。
+快照与增量的格式版本 `version` 均须为 `2`，与每次提交递增的 `revision` 分开。旧版快照与增量不兼容，旧任务字段 `priority` 即使为 0 也不接受。升级前用旧版排空并另存旧状态，新版从新实例开始。
+
+快照的 `admission` 保存完整待准入请求身份和顺序。恢复时校验状态身份 `identity`、内容摘要 `checksum` 和[引用、状态及执行身份](../../src/model.ts)。已执行任务要求的开关可以关闭，但必须存在于快照中；尚未执行的任务可以等待未定义的开关。
 
 只续接同一条历史：每个增量的 `baseRevision` 和 `baseId` 须分别匹配前一状态的 `revision` 和 `identity`。无效输入抛错，原实例不变。
 

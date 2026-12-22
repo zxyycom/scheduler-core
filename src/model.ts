@@ -7,7 +7,6 @@ export type Uses = Readonly<Record<string, number>>;
 
 export type Task = {
   id: string;
-  priority?: number;
   dependsOn?: readonly string[];
   observes?: readonly string[];
   requires?: readonly string[];
@@ -15,7 +14,17 @@ export type Task = {
   uses?: Uses;
 };
 
+export type QueueRef = Readonly<
+  | { kind: "start"; id: string }
+  | { kind: "usage"; id: string; run: string; requestId: string }
+>;
+export type Placement = Readonly<{ before: QueueRef } | { after: QueueRef }>;
+export type QueueMove = Placement & { readonly target: QueueRef };
+export type QueueEntry = QueueRef & { status: "pending" | "paused"; reasons: Reason[] };
+
 export type Edit = {
+  revision?: number;
+  move?: readonly QueueMove[];
   add?: readonly Task[];
   update?: readonly Task[];
   remove?: readonly string[];
@@ -34,11 +43,9 @@ export type QueuedUsage = Readonly<{
   status: "pending" | "paused" | "granted" | "cancelled" | "exceeded" | "deadlock";
 }>;
 
-// An application follows the last task issued at registration. Revision breaks
-// ties between applications without renumbering any tasks (including retired IDs).
 export type Registration = {
-  order: number; queuedAt: number; request: QueuedUsage;
-  statusAt?: number; replacedAt?: number;
+  queuedAt: number; request: QueuedUsage;
+  statusAt: number; replacedAt?: number;
 };
 export type QueueData = { requests: Registration[]; retired: string[]; residents: string[] };
 export type InitialCapacity = "auto" | "strict" | "host";
@@ -47,23 +54,25 @@ export type SnapshotData = Required<StateOptions> & {
   lastRun: number;
   retired: string[];
   tasks: Entry[];
+  admission: QueueRef[];
   queue?: QueueData;
   initialCapacity?: InitialCapacity;
   initialExceeded?: string[];
 };
 
 export type Snapshot = SnapshotData & {
-  version: 1;
+  version: 2;
   revision: number;
   identity: string;
   checksum: string;
 };
 
 export type QuotaReason<Amount extends number | string = number> = {
-  kind: "quota"; name: string; used: number; limit: number; amount: Amount;
+  kind: "quota"; name: string; used: number; limit: number; amount: Amount; queued?: number;
 };
 
 export type Reason =
+  | { kind: "delivery" }
   | { kind: "status"; status: Status }
   | { kind: "dependsOn" | "observes"; id: string; status: Status }
   | { kind: "condition"; name: string }
@@ -154,10 +163,10 @@ export function options(value: unknown, path = "options"): Required<StateOptions
   };
 }
 
-const taskFields = ["id", "priority", ...relations];
+const taskFields = ["id", ...relations];
 const emptyList: readonly string[] = Object.freeze([]);
 const defaults = {
-  priority: 0, dependsOn: emptyList, observes: emptyList, requires: emptyList, mutex: emptyList,
+  dependsOn: emptyList, observes: emptyList, requires: emptyList, mutex: emptyList,
   uses: Object.freeze({}),
 };
 
@@ -172,9 +181,6 @@ export function readTask(input: unknown, path: string, mode: "add" | "update" | 
     }
   }
   const task: Task = { id: name(raw.id, `${path}.id`) };
-  if (raw.priority !== undefined) {
-    task.priority = integer(raw.priority, `${path}.priority`, Number.MIN_SAFE_INTEGER);
-  }
   for (const key of lists) {
     if (raw[key] !== undefined) task[key] = Object.freeze(names(raw[key], `${path}.${key}`));
   }
@@ -194,7 +200,6 @@ export function sameUses(a: Uses, b: Uses): boolean {
 
 export function changedFields(task: Task, base: Definition): Readonly<Task> | null {
   const patch: Task = { id: task.id };
-  if (task.priority !== undefined && task.priority !== base.priority) patch.priority = task.priority;
   for (const key of lists) {
     const list = task[key];
     if (list && (list.length !== base[key].length || list.some((v, i) => v !== base[key][i]))) {
@@ -205,9 +210,42 @@ export function changedFields(task: Task, base: Definition): Readonly<Task> | nu
   return Object.keys(patch).length === 1 ? null : Object.freeze(patch);
 }
 
+export function readRef(input: unknown, path: string): QueueRef {
+  const raw = record(input, path);
+  const id = name(raw.id, `${path}.id`);
+  const { kind } = raw;
+  if (kind === "start") {
+    record(raw, path, ["kind", "id"], true);
+    return Object.freeze({ kind, id });
+  }
+  if (kind !== "usage") throw new TypeError(`${path}.kind: expected start or usage`);
+  record(raw, path, ["kind", "id", "run", "requestId"], true);
+  const run = readRun(raw.run, `${path}.run`);
+  return Object.freeze({ kind, id, run, requestId: name(raw.requestId, `${path}.requestId`) });
+}
+
+export function readPlacement(raw: Record<string, unknown>, path: string): Placement {
+  if (("before" in raw) === ("after" in raw)) throw new TypeError(`${path}: expected either before or after`);
+  return Object.freeze("before" in raw
+    ? { before: readRef(raw.before, `${path}.before`) }
+    : { after: readRef(raw.after, `${path}.after`) });
+}
+
+export function readMoves(value: unknown, path: string) {
+  return items(value, path).map((item, i) => {
+    const key = `${path}[${i}]`;
+    const raw = record(item, key, ["target", "before", "after"]);
+    return Object.freeze({ target: readRef(raw.target, `${key}.target`), ...readPlacement(raw, key) });
+  });
+}
+
 export function readEdit(input: unknown, path = "edit") {
-  const { add = [], update = [], remove = [] } = record(input, path, ["add", "update", "remove"]);
+  const { add = [], update = [], remove = [], move = [], revision } =
+    record(input, path, ["add", "update", "remove", "move", "revision"]);
+  const moves = readMoves(move, `${path}.move`);
   return {
+    revision: revision === undefined && !moves.length ? undefined : integer(revision, `${path}.revision`),
+    move: moves,
     add: items(add, `${path}.add`).map((item, i) => definition(readTask(item, `${path}.add[${i}]`, "add"))),
     update: items(update, `${path}.update`).map((item, i) => readTask(item, `${path}.update[${i}]`, "update")),
     remove: names(remove, `${path}.remove`),
@@ -344,7 +382,7 @@ function readQueue(value: unknown): QueueData {
   const raw = record(value, "snapshot.queue", ["requests", "retired", "residents"], true);
   const requests = items(raw.requests, "snapshot.queue.requests").map((item, i): Registration => {
     const path = `snapshot.queue.requests[${i}]`;
-    const row = record(item, path, ["order", "queuedAt", "request", "statusAt", "replacedAt"]);
+    const row = record(item, path, ["queuedAt", "request", "statusAt", "replacedAt"]);
     const input = record(row.request, path + ".request", ["requestId", "id", "run", "uses", "status"], true);
     const { status } = input;
     if (status !== "pending" && status !== "paused" && status !== "granted" &&
@@ -352,11 +390,11 @@ function readQueue(value: unknown): QueueData {
       throw new Error(`${path}: invalid request status`);
     }
     return {
-      order: integer(row.order, path + ".order", 1), queuedAt: integer(row.queuedAt, path + ".queuedAt", 1),
+      queuedAt: integer(row.queuedAt, path + ".queuedAt", 1),
       request: Object.freeze({
         requestId: name(input.requestId, path + ".request.requestId"), ...readUsageTarget(input, path + ".request"), status,
       }),
-      ...("statusAt" in row && { statusAt: integer(row.statusAt, path + ".statusAt", 1) }),
+      statusAt: integer(row.statusAt, path + ".statusAt", 1),
       ...("replacedAt" in row && { replacedAt: integer(row.replacedAt, path + ".replacedAt", 1) }),
     };
   });
@@ -367,11 +405,12 @@ function readQueue(value: unknown): QueueData {
 
 export function readSnapshot(value: unknown): Snapshot {
   const fields = ["version", "revision", "identity", "checksum", "lastRun", "limits", "conditions", "retired", "tasks"];
-  const raw = record(value, "snapshot", [...fields, "queue", "initialCapacity", "initialExceeded"]);
+  const raw = record(value, "snapshot", [...fields, "admission", "queue", "initialCapacity", "initialExceeded"]);
   for (const key of fields) {
     if (raw[key] === undefined) throw new TypeError(`snapshot.${key}: required field missing`);
   }
-  if (raw.version !== 1) throw new RangeError("snapshot.version: expected 1");
+  if (raw.version !== 2) throw new RangeError("snapshot.version: expected 2");
+  const admission = items(raw.admission, "snapshot.admission").map((ref, i) => readRef(ref, `snapshot.admission[${i}]`));
   const revision = integer(raw.revision, "snapshot.revision");
   const identity = name(raw.identity, "snapshot.identity");
   const checksum = name(raw.checksum, "snapshot.checksum");
@@ -422,7 +461,7 @@ export function readSnapshot(value: unknown): Snapshot {
   const postorder = validateEdges(definitions, new Map(), new Set());
   validateHistory(tasks, postorder, sequences);
   return {
-    version: raw.version, revision, identity, checksum, lastRun, retired, tasks: [...tasks.values()], ...config,
+    version: raw.version, revision, identity, checksum, lastRun, retired, tasks: [...tasks.values()], admission, ...config,
     ...("queue" in raw ? { queue: readQueue(raw.queue) } : {}),
     ...(initialCapacity === "strict" || initialCapacity === "host" ? { initialCapacity } : {}),
     ...("initialExceeded" in raw && { initialExceeded: names(raw.initialExceeded, "snapshot.initialExceeded") }),

@@ -1,17 +1,17 @@
 import { waiting, type Definition, type Entry } from "./model.ts";
 
 export type Candidate = {
-  task: Pick<Definition, "id" | "priority" | "mutex" | "requires" | "uses">;
-  order: number;
-  queuedAt?: number;
+  task: Pick<Definition, "id" | "mutex" | "requires" | "uses">;
+  position: number;
+  kind: "start" | "usage";
 };
 
 export function rank(a: Candidate, b: Candidate): number {
-  return b.task.priority - a.task.priority || a.order - b.order || (a.queuedAt ?? 0) - (b.queuedAt ?? 0);
+  return a.position - b.position;
 }
 
 export type Blocker =
-  | { kind: "condition" | "mutex"; name: string }
+  | { kind: "condition" | "mutex" | "delivery"; name: string }
   | { kind: "quota"; name: string; amount: number };
 
 // A linked node is either in the active heap (null), in a waiting bucket,
@@ -35,12 +35,12 @@ function before(a: Node, b: Node) {
   return rank(head(a).entry, head(b).entry) < 0;
 }
 
-function place<T extends Node>(heap: T[], index: number, item: T) {
+function place<T extends Node>(heap: T[], index: number, item: T, root = 0) {
   const put = (at: number, value: T) => {
     heap[at] = value;
     value.at = at;
   };
-  while (index > 0) {
+  while (index > root) {
     const parent = Math.floor((index - 1) / 2);
     if (!before(item, heap[parent]!)) break;
     put(index, heap[parent]!);
@@ -55,6 +55,10 @@ function place<T extends Node>(heap: T[], index: number, item: T) {
     index = child;
   }
   put(index, item);
+}
+
+function heapify(heap: Node[]) {
+  for (let i = Math.floor(heap.length / 2) - 1; i >= 0; i--) place(heap, i, heap[i]!, i);
 }
 
 function detach<T extends Node>(heap: T[], index: number) {
@@ -88,16 +92,47 @@ function join(item: Item, group?: Group): Group {
 
 export class Ready {
   #entry: (id: string) => Entry;
+  // One outstanding request per task: either its start or its running
+  // ticket's replacement. Pausing or parking never removes its position.
+  #positions = new Map<string, number>();
+  #tail = 0;
   #remaining = new Map<string, number>();
   #items = new Map<string, Item>();
   #active: Node[] = [];
   #waiting: Record<Blocker["kind"], Map<string, Bucket>> = {
-    condition: new Map(), mutex: new Map(), quota: new Map(),
+    condition: new Map(), mutex: new Map(), quota: new Map(), delivery: new Map(),
   };
   #dirty = new Set<Bucket>();
 
   constructor(entry: (id: string) => Entry) {
     this.#entry = entry;
+  }
+
+  ids() { return this.#positions.keys(); }
+  position(id: string) { return this.#positions.get(id); }
+
+  append(id: string) {
+    this.#positions.set(id, ++this.#tail);
+  }
+
+  leave(id: string) {
+    this.remove(id);
+    this.#positions.delete(id);
+  }
+
+  reorder(ids: readonly string[]) {
+    this.#positions.clear();
+    this.#tail = 0;
+    for (const id of ids) this.append(id);
+    // Keep blocker indexes intact. Repair parked and active group heaps
+    // before repairing the outer heap, which compares their heads.
+    const groups = new Set<Group>();
+    for (const { entry, location } of this.#items.values()) {
+      entry.position = this.#positions.get(entry.task.id)!;
+      if (location && "members" in location) groups.add(location);
+    }
+    for (const group of groups) heapify(group.members);
+    heapify(this.#active);
   }
 
   refresh(entry: Entry): void {
@@ -115,7 +150,7 @@ export class Ready {
       if (waiting(status) || status === "running") remaining++;
     }
     if (remaining) this.#remaining.set(id, remaining);
-    else this.insert(entry);
+    else this.insert(entry.task, "start");
   }
 
   remove(id: string): void {
@@ -130,7 +165,7 @@ export class Ready {
     const item = this.#items.get(entry.task.id);
     if (!item) return;
     this.#withdraw(item);
-    item.entry = entry;
+    item.entry.task = entry.task;
     place(this.#active, this.#active.length, item);
   }
 
@@ -144,10 +179,11 @@ export class Ready {
       return;
     }
     this.#remaining.delete(id);
-    this.insert(entry);
+    this.insert(entry.task, "start");
   }
 
-  insert(entry: Candidate) {
+  insert(task: Candidate["task"], kind: Candidate["kind"]) {
+    const entry = { task, kind, position: this.#positions.get(task.id)! };
     const item: Item = { entry, at: -1, location: null };
     this.#items.set(entry.task.id, item);
     place(this.#active, this.#active.length, item);

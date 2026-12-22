@@ -6,7 +6,7 @@
 
 `vibe-check` 在执行前验证并冻结计划，以便统一预算、预检依赖和确定取消边界（归档决策 `260805-use-static-check-task-plans-with-shared-scheduling`、`260815-execute-check-scopes-through-one-task-graph`）。
 
-在线追加时，重放选择可能让新来的高优先级项取代已经发出的任务。本库[保留已发出的执行，校验每组变更的最终图](../decisions/261214-rebuild-for-dynamic-graphs.md)。[改边走查](state-walkthrough.md#改边与批量控制)记录了同组前向引用获准、依赖与观察混合成环被拒的结果。
+在线追加时，重放选择可能让新移到队首的请求取代已经发出的任务。本库[保留已发出的执行，校验每组变更的最终图](../decisions/261214-rebuild-for-dynamic-graphs.md)。[改边走查](state-walkthrough.md#改边与批量控制)记录了同组前向引用获准、依赖与观察混合成环被拒的结果。
 
 ## 关系索引与共享条件
 

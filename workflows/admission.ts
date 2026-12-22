@@ -4,7 +4,9 @@ const state = new State({ conditions: { A: false }, limits: { submit: 2 } });
 const shared = { requires: ['A'], mutex: ['writer'] };
 state.edit({ add: [
   { id: 'small', ...shared, uses: { submit: 1 } },
-  { id: 'large', ...shared, uses: { submit: 2 }, priority: 1 },
+  { id: 'large', ...shared, uses: { submit: 2 } },
+], revision: state.revision, move: [
+  { target: { kind: 'start', id: 'large' }, before: { kind: 'start', id: 'small' } },
 ] });
 
 function pick(graph: State, step: string) {
@@ -19,7 +21,7 @@ state.setCondition('A', true);
 pick(state, 'A 开启，额度 0');
 state.setLimit('submit', 2);
 const preview = state.select(undefined, { preview: true });
-if (!preview) throw new Error('两项均满足额度，但选择预演为空，无法比较优先级');
+if (!preview) throw new Error('两项均满足额度，但选择预演为空，无法比较队列顺序');
 if (preview.change.kind !== 'running') throw new Error(`选择预演返回了意外的变更：${preview.change.kind}`);
 console.log('额度 2，预演选中', preview.change.id, '实际在途', state.usage().running);
 state.setLimit('submit', 1);
