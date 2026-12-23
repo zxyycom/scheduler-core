@@ -9,7 +9,7 @@
 - [`node workflows/relations.ts`](relations.ts)：核对[按位置暂停和结算](../docs/resources/relations.md)。交换两条长短不同的支持路径时，共享工作的许可应保持不变。部分解除后其他限制仍生效，变更被拒或预演过期时原图不变。
 - [`node workflows/bulk.ts`](bulk.ts)：给 32 个目标各追加一个观察对象。对比整列替换和[差异编辑](../docs/resources/state.md#编辑任务图)的输入引用数 `refs`、增量字节 `bytes`，核对正反查、队序和恢复。另验重复引用、整组拒绝、失败阻断、两种暂停叠加和降额后等量转交。
 - [`node workflows/resources.ts`](resources.ts)：验证资源映射、汇合路径、循环、溢出与修订隔离。
-- [`node workflows/queue.ts`](queue.ts)：核对[改图与移动](../docs/resources/state.md#调整准入顺序)、预演与重放、[初次超限模式](../docs/resources/state.md#初次超限模式)和调额。对照默认与策略选择、[暂缓交付](../docs/resources/state.md#接收方还未接回时)与暂停时的补位顺序。只归还一份再撤销唯一能满足的申请，下一次空选应保持候选检查数不变。
+- [`node workflows/queue.ts`](queue.ts)：核对[改图与移动](../docs/resources/state.md#调整准入顺序)、预演与重放、[初次超限模式](../docs/resources/state.md#初次超限模式)和调额。对照默认与策略选择、[暂缓交付](../docs/resources/state.md#接收方还未接回时)与暂停时的补位顺序。另验[重试依据](../docs/resources/state.md#等待立即调整的重试机会)：同一修订可复用贡献者，撤销或另一池余量下降可使依据失效，预演撤销则不产生失效键。
 - [`node workflows/waiting.ts`](waiting.ts)：核对[停滞原因](../docs/resources/state.md#诊断停滞)。对照常驻票等量接收前后、环外等待与多池互等、同池不同需求和持有量。拒绝登记时原票不变；重放旧登记时，再对照只等新票的申请有无原占用。
 
 读 `queue.ts` 的单池争用输出时，区分唤醒后逐个重试（`retry`）、按登记顺序排空（`queued`）和整批移动后反序排空（`reverse`）。脚本断言各组的获配次序和最终零占用。先对齐 `grants`，再比较 `attempts`、`retries` 和候选检查数 `checks`。计数从初次取票后开始，`checks` 不衡量改序和保存成本。

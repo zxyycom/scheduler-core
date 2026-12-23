@@ -27,6 +27,8 @@ export type UsageResult = { ok: true } | { ok: false; paused?: true; reasons: Sh
 
 type Pool = { limit: number; used: number };
 type Bucket = Map<string, number>;
+type Retry = readonly (readonly string[])[];
+type Claims = { total: number; contributors: Candidate[] } | { total: number; retry: Retry };
 type Delivery = { unavailable: Map<string, string>; deferred: string[]; claims: Bucket };
 type Mode = Preview | undefined;
 type SingleUsage<P extends Mode> = [ticket: Ticket, uses: Uses, mode?: P];
@@ -66,7 +68,8 @@ export class State {
   #queue = new UsageQueue(this.#ready, this.#tasks, this.#pools, this.#suspended);
   #initial: InitialCapacity;
   #overCapacity = new Set<string>();
-  #claims = new Map<string, number>();
+  #claims = new Map<string, number | Claims>();
+  #retryFacts: Map<Candidate, Retry[number]> | undefined;
   #admissionChecks = 0;
   #run = 0;
   #revision = 0;
@@ -139,6 +142,7 @@ export class State {
     }
     const result = plan.publish();
     this.#claims.clear();
+    this.#retryFacts = undefined;
     this.#revision = delta.revision;
     this.#identity = delta.identity!;
     this.#previews = undefined;
@@ -1036,11 +1040,15 @@ export class State {
   }
 
   // Protect immediately eligible claims without dispatching a task from
-  // setUsage. Probe only contenders for this pool, once per revision. A host
+  // setUsage. Cache the contenders' total for this pool and revision. A host
   // can drain admit() to resolve mutually exclusive claims and use any slack.
-  #claimed(name: string, balance: number, checked?: Map<Candidate, boolean>) {
+  #claimed(name: string, balance: number, checked?: Map<Candidate, boolean>, proveAbove?: number) {
     const cached = this.#claims.get(name);
-    if (cached !== undefined) return cached;
+    if (typeof cached === "object") return cached.total;
+    // A prior plain setUsage cached just the amount. Only revisit it if
+    // that amount actually denies a caller asking for retry evidence.
+    if (cached !== undefined && (proveAbove === undefined || cached <= proveAbove)) return cached;
+    const contributors: Candidate[] | undefined = proveAbove === undefined ? undefined : [];
     let total = 0;
     const count = (id: string) => {
       const entry = this.#ready.candidate(id);
@@ -1051,7 +1059,10 @@ export class State {
         fits = !this.#blocker(entry);
         checked?.set(entry, fits);
       }
-      if (fits) total = Math.min(balance, total + entry.task.uses[name]!);
+      if (fits) {
+        contributors?.push(entry);
+        total = Math.min(balance, total + entry.task.uses[name]);
+      }
     };
     for (const id of this.#queue.increasing(name)) {
       count(id);
@@ -1061,8 +1072,96 @@ export class State {
       count(id);
       if (total === balance) break;
     }
-    this.#claims.set(name, total);
+    // A multi-pool attempt may share one eligibility check across all
+    // pools. Keep each list, even if only the first denial needs keys now.
+    this.#claims.set(name, contributors && total ? { total, contributors } : total);
     return total;
+  }
+
+  // The same candidate can contribute to many different pools. Expand its
+  // constraints only once. A replacement declares only its net increases.
+  #retryKeys({ task }: Candidate) {
+    const keys = new Set([`task:${task.id}`]);
+    for (const name of Object.keys(task.uses)) keys.add(`quota:${name}`);
+    for (const name of task.requires) keys.add(`condition:${name}`);
+    for (const name of task.mutex) keys.add(`mutex:${name}`);
+    return Object.freeze([...keys]);
+  }
+
+  #retryProof(contributors: Candidate[]) {
+    const facts = this.#retryFacts ??= new Map<Candidate, Retry[number]>();
+    const proof = contributors.map(candidate => {
+      const cached = facts.get(candidate);
+      if (cached) return cached;
+      const keys = this.#retryKeys(candidate);
+      facts.set(candidate, keys);
+      return keys;
+    });
+    return Object.freeze(proof);
+  }
+
+  // The host still watches every reported pool and the caller's own
+  // suspension. If any real balance is short, no additional proof is needed.
+  setUsageWithRetry(ticket: Ticket, uses: Uses): Commit<UsageResult> & { retry?: Retry } {
+    if (arguments.length > 2) throw new TypeError("setUsageWithRetry: unexpected argument");
+    const commit = this.#mutate(undefined, () =>
+      this.#setUsage([this.#usageUpdate(ticket, uses, "setUsage")], { retry: true }));
+    const { result } = commit;
+    if (result.ok || !result.reasons.length || result.reasons.some(reason => !reason.queued)) return commit;
+
+    const { name } = result.reasons[0];
+    let claim = this.#claims.get(name);
+    if (typeof claim !== "object") throw new Error(`Missing retry evidence for quota ${name}`);
+    if ("contributors" in claim) {
+      claim = { total: claim.total, retry: this.#retryProof(claim.contributors) };
+      this.#claims.set(name, claim);
+    }
+    return { ...commit, retry: claim.retry };
+  }
+
+  // Consume a live commit before cleaning up its tasks or request history.
+  // The host already records the pools whose actual usage changed. Only
+  // withdrawals and losses of eligibility can invalidate prior contributors.
+  *usageRetryChanges(delta: Delta, changedPools: readonly string[]) {
+    if (!delta.identity) return;
+    const { change } = delta;
+    const { kind } = change;
+    if (kind === "limit") {
+      yield `quota:${change.name}`;
+      return;
+    }
+    for (const name of changedPools) yield `quota:${name}`;
+    switch (kind) {
+      case "condition":
+        if (!change.enabled) yield `condition:${change.name}`;
+        break;
+      case "graph":
+        for (const { id } of change.update) yield `task:${id}`;
+        for (const id of change.remove) yield `task:${id}`;
+        for (const id of change.control?.pause ?? []) yield `task:${id}`;
+        break;
+      case "paused": case "stopped": case "initialExceeded":
+        for (const id of change.ids) yield `task:${id}`;
+        break;
+      case "cancelled": case "usagePaused": {
+        const request = this.#queue.get(change.requestId);
+        if (!request) throw new Error(`usageRetryChanges: missing request ${change.requestId}; read before cleanup`);
+        yield `task:${request.id}`;
+        break;
+      }
+      case "running":
+        for (const name of this.#entry(change.id).task.mutex) yield `mutex:${name}`;
+        yield `task:${change.id}`;
+        break;
+      case "granted": case "succeeded": case "failed":
+        yield `task:${change.id}`;
+        break;
+      case "usage": // Covered by changedPools.
+      case "retired": case "pending": case "resident":
+      case "queued": case "preCancelled": case "usageResumed":
+        break;
+      default: throw new Error("Unknown retry change: " + (kind satisfies never));
+    }
   }
 
   setUsage<P extends Mode = undefined>(...args: SingleUsage<P>): Mutation<UsageResult, P>;
@@ -1094,7 +1193,7 @@ export class State {
   }
 
   #setUsage(
-    requests: readonly UsageUpdate[], { batchPath, granting }: { batchPath?: string; granting?: string } = {},
+    requests: readonly UsageUpdate[], { batchPath, granting, retry }: { batchPath?: string; granting?: string; retry?: boolean } = {},
   ): Plan<UsageResult> {
     const seen = new Set<string>();
     const update: UsageUpdate[] = [];
@@ -1131,7 +1230,9 @@ export class State {
       if (amount <= 0n) continue;
       const { used, limit } = this.#pools.get(name)!;
       const balance = limit - used;
-      const queued = protect && amount <= balance ? this.#claimed(name, balance, checked) : 0;
+      const queued = protect && amount <= balance
+        ? this.#claimed(name, balance, checked, retry ? balance - Number(amount) : undefined)
+        : 0;
       if (amount > balance - queued) {
         reasons.push({
           kind: "quota", name, used, limit,

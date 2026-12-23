@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { State, type Ticket, type Uses } from "../src/state.ts";
+import { State, type Delta, type Ticket, type Uses } from "../src/state.ts";
 import { checkpoint, deltaFor } from "../src/delta.ts";
 
 function start(state: State, id: string, uses: Uses = {}) {
@@ -215,6 +215,70 @@ const order = (state: State) => state.admissionQueue().entries.map(row => row.id
   assert(s.setUsage(b, {}).result.ok);
   assert(s.setUsage(b, { cpu: 1 }).result.ok);
   assert.equal(s.admit().result?.id, "a");
+}
+
+// One claim denies +2, but both claims are needed to deny +1. An unrelated
+// commit neither invalidates the old evidence nor makes it safe to reuse.
+{
+  const s = new State({ limits: { gpu: 2, cpu: 1, disk: 1 } });
+  const a = start(s, "A", { disk: 1 });
+  const d = start(s, "D");
+  const b = start(s, "B");
+  s.queueUsage(a, { gpu: 1, disk: 1 }, "first");
+  const base = s.snapshot();
+  assert.throws(() => Reflect.apply(s.setUsageWithRetry, s, [b, { gpu: 1 }, { preview: true }]), TypeError);
+  const plain = s.setUsage(b, { gpu: 2 });
+  const { retry, ...attempt } = s.setUsageWithRetry(b, { gpu: 2 });
+  assert.deepEqual(attempt, plain);
+  assert(retry && Object.isFrozen(retry) && retry.every(Object.isFrozen));
+  assert.deepEqual(s.snapshot(), base);
+  const disk = s.setLimit("disk", 2).delta!;
+  assert(![...s.usageRetryChanges(disk, [])].some(key => retry.flat().includes(key)));
+  s.queueUsage(d, { gpu: 1, cpu: 1 }, "second");
+  const both = s.setUsageWithRetry(b, { gpu: 1, cpu: 1 }).retry;
+  const checked = s.admissionChecks;
+  const gpu = s.setUsageWithRetry(b, { gpu: 1 }).retry;
+  const cpu = s.setUsageWithRetry(b, { cpu: 1 }).retry;
+  assert(gpu && cpu && (both === gpu || both === cpu)); // Either pool explains the denial.
+  assert.equal(s.setUsageWithRetry(b, { gpu: 2 }).retry, gpu);
+  assert(gpu.length === 2 && cpu.length === 1 && gpu.includes(cpu[0]));
+  assert.equal(s.admissionChecks, checked);
+  const cancel = s.cancelUsage("second", { preview: true })!;
+  assert.deepEqual([...s.usageRetryChanges(cancel, [])], []);
+  const changes = [...s.usageRetryChanges(s.apply(cancel).delta!, [])];
+  assert(changes.some(key => gpu.flat().includes(key)));
+  assert(!changes.some(key => retry.flat().includes(key)));
+  assert(!s.setUsage(b, { gpu: 2 }).result.ok);
+  assert(s.setUsage(b, { gpu: 1 }).result.ok);
+  // CPU is physically short, so removing the GPU claim alone cannot help.
+  const mixed = s.setUsageWithRetry(b, { gpu: 2, cpu: 2 });
+  assert(!mixed.result.ok && mixed.retry === undefined);
+}
+
+// Every edit makes the initial contender ineligible without returning any
+// GPU. Waiters must not need to inspect the contender or probe the queue.
+{
+  const s = new State({ limits: { gpu: 1, cpu: 1 }, conditions: { gate: true } });
+  const worker = start(s, "worker");
+  s.edit({ add: [
+    { id: "job", uses: { gpu: 1, cpu: 1 }, requires: ["gate"], mutex: ["writer"] },
+    { id: "lock", mutex: ["writer"] }, { id: "busy", uses: { cpu: 1 } },
+  ] });
+  const cases: [(x: State) => Delta | null, string[]][] = [
+    [x => x.setCondition("gate", false).delta, []],
+    [x => x.select(() => "lock").delta, []],
+    [x => x.select(() => "busy").delta, ["cpu"]],
+    [x => x.edit({ update: [{ id: "job", dependsOn: ["lock"] }] }).delta, []],
+    [x => x.edit({ remove: ["job"] }).delta, []],
+  ];
+  for (const [edit, pools] of cases) {
+    const x = s.fork();
+    const ticket = x.ticket(worker.id, worker.run)!;
+    const { result, retry } = x.setUsageWithRetry(ticket, { gpu: 1 });
+    assert(!result.ok && retry);
+    assert([...x.usageRetryChanges(edit(x)!, pools)].some(key => retry.flat().includes(key)));
+    assert(x.setUsage(ticket, { gpu: 1 }).result.ok);
+  }
 }
 
 // Lowering a limit retires affected initial and dynamic requests together,
