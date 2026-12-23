@@ -91,15 +91,28 @@ function linkWeightedOwners(owners: Owner[], waits: readonly Shortage[], ticketF
     const next = firstIndex(owners.length, i => i >= start && sum(i + 1) > slack);
     return countAbove(slack - sum(next));
   }
+  // Non-owners at the same threshold use identical sums. Keep the
+  // last such prefix for this pool without indexing every distinct limit.
+  let sharedMaxHeld: number | undefined;
+  let sharedPrefix: Vertex | undefined;
   for (const { taskId, maxHeld } of waits) {
     const ticket = ticketFor(taskId);
     const self = position.get(ticket) ?? owners.length;
     const own = owners[self]?.amount ?? 0;
+    if (!own && sharedPrefix && sharedMaxHeld === maxHeld) {
+      link(ticket, sharedPrefix);
+      continue;
+    }
     // Two equivalent tests: keep more than the slack or return at
     // least the deficit. Each can witness a different combination.
     const keep = contributorCount(self, maxHeld - own);
     const release = contributorCount(self, totals[owners.length] - maxHeld - 1);
-    link(ticket, prefixes[Math.max(keep, release) - 1]);
+    const prefix = prefixes[Math.max(keep, release) - 1];
+    if (!own) {
+      sharedMaxHeld = maxHeld;
+      sharedPrefix = prefix;
+    }
+    link(ticket, prefix);
   }
 }
 

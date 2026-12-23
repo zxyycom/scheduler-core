@@ -185,14 +185,14 @@ export class UsageQueue {
       if (count) remaining.set(id, count);
       else ready.push(id);
     }
-    if (ready.length) {
-      for (const bucket of shortages.values()) bucket.sort((a, b) => a.maxHeld - b.maxHeld);
-    }
     for (const id of ready) {
       // Completion returns the original holdings, not the entire target.
       for (const [key, n] of Object.entries(this.#held(id))) {
         const bucket = shortages.get(key);
         if (scope && !bucket) continue;
+        // Only a return to this pool can clear its shortages. The first
+        // return records its new total in held; later ones reuse the order.
+        if (bucket && bucket.length > 1 && !held.has(key)) bucket.sort((a, b) => a.maxHeld - b.maxHeld);
         const total = totalHeld(key) - n;
         held.set(key, total);
         while (bucket?.length && bucket[bucket.length - 1]!.maxHeld >= total) {

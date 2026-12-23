@@ -237,6 +237,30 @@ for (const extra of [false, true]) {
   assert.deepEqual(reasons(restored), { A: "deadlock", B: "deadlock", C: "blocked", D: "blocked" });
 }
 
+// L waits for all four disk holders. Returning X's and L's units of p
+// can satisfy C and Y. X also needs two more but cannot return its own;
+// Z needs three. Both must wait for A, so neither closes a cycle with L.
+for (const ownerFirst of [false, true]) {
+  const s = new State({ limits: { p: 7, q: 2, t: 1, disk: 4 } });
+  const c = { id: "C", uses: { disk: 1 }, target: { p: 2 } };
+  const x = { id: "X", uses: { p: 1, disk: 1 }, target: { p: 3 } };
+  const tasks = [
+    { id: "A", uses: { p: 3, q: 1 }, target: { t: 1 } },
+    { id: "D", uses: { t: 1 }, target: { q: 1 } },
+    ...(ownerFirst ? [x, c] : [c, x]),
+    { id: "Y", uses: { disk: 1 }, target: { p: 2 } },
+    { id: "Z", uses: { disk: 1 }, target: { p: 3 } },
+    { id: "L", uses: { p: 1 }, target: { disk: 4 } },
+  ] as const;
+  s.edit({ add: tasks.map(({ id, uses }) => ({ id, uses })) });
+  for (const { id, target } of tasks) s.queueUsage(s.select().result!, target, id);
+  s.setLimit("q", 1);
+  s.setLimit("p", 5);
+  assert.deepEqual(reasons(s), {
+    A: "deadlock", D: "deadlock", C: "deadlock", X: "blocked", Y: "deadlock", Z: "blocked", L: "deadlock",
+  }, `ownerFirst=${ownerFirst}`);
+}
+
 // Compare registration before and after the same cut. With 2+1 held at
 // capacity 3, both block together at demand 1, only the 2 at 2, either at 3.
 for (const [holdings, demand, closes] of [
