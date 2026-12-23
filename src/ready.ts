@@ -19,15 +19,15 @@ export type Blocker =
 
 // A linked node is either in the active heap (null), in a waiting bucket,
 // or in a group. Only individual items can belong to a group.
-type Wait = { bucket: Bucket; key: number | Group };
-type Item = Candidate & { at: number; location: Group | Wait | null };
-type Group = { members: Item[]; common: Set<string>; at: number; location: Wait | null };
+type Level = { bucket: Bucket; demand: number; at: number; nodes: Node[] };
+type Item = Candidate & { at: number; location: Group | Level | null };
+type Group = { members: Item[]; common: Set<string>; at: number; location: Level | null };
 type Node = Item | Group;
 type Bucket = {
   kind: Blocker["kind"];
   name: string;
-  nodes: Map<number | Group, Node>;
-  minimum: number;
+  levels: Level[];
+  byDemand: Map<number, Level>;
 };
 
 function head(node: Node): Item {
@@ -38,7 +38,11 @@ function before(a: Node, b: Node) {
   return rank(head(a), head(b)) < 0;
 }
 
-function place<T extends Node>(heap: T[], index: number, item: T, root = 0) {
+function smaller(a: Level, b: Level) {
+  return a.demand < b.demand;
+}
+
+function place<T extends { at: number }>(heap: T[], index: number, item: T, before: (a: T, b: T) => boolean, root = 0) {
   const put = (at: number, value: T) => {
     heap[at] = value;
     value.at = at;
@@ -61,13 +65,13 @@ function place<T extends Node>(heap: T[], index: number, item: T, root = 0) {
 }
 
 function heapify(heap: Node[]) {
-  for (let i = Math.floor(heap.length / 2) - 1; i >= 0; i--) place(heap, i, heap[i]!, i);
+  for (let i = Math.floor(heap.length / 2) - 1; i >= 0; i--) place(heap, i, heap[i]!, before, i);
 }
 
-function detach<T extends Node>(heap: T[], index: number) {
+function detach<T extends { at: number }>(heap: T[], index: number, before: (a: T, b: T) => boolean) {
   heap[index]!.at = -1;
   const last = heap.pop()!;
-  if (index < heap.length) place(heap, index, last);
+  if (index < heap.length) place(heap, index, last, before);
 }
 
 function declarationKey(reason: Blocker) {
@@ -89,7 +93,7 @@ function join(item: Item, group?: Group): Group {
   if (group) group.common = common;
   else group = { at: -1, location: null, members: [], common };
   item.location = group;
-  place(group.members, group.members.length, item);
+  place(group.members, group.members.length, item, before);
   return group;
 }
 
@@ -175,7 +179,7 @@ export class Ready {
     if (!item) return;
     this.#withdraw(item);
     item.task = entry.task;
-    place(this.#active, this.#active.length, item);
+    place(this.#active, this.#active.length, item, before);
   }
 
   release(id: string, count: number): void {
@@ -188,7 +192,7 @@ export class Ready {
   activate(task: Candidate["task"], kind: Candidate["kind"]) {
     const item: Item = { task, kind, slot: this.#slot(task.id), at: -1, location: null };
     this.#items.set(task.id, item);
-    place(this.#active, this.#active.length, item);
+    place(this.#active, this.#active.length, item, before);
   }
 
   candidate(id: string): Candidate | undefined { return this.#items.get(id); }
@@ -203,17 +207,27 @@ export class Ready {
   #withdraw(node: Node): void {
     const { location, at } = node;
     node.location = null;
-    if (!location) return detach(this.#active, at);
+    if (!location) return detach(this.#active, at, before);
     if ("members" in location) {
       const group = location;
-      detach(group.members, at);
+      detach(group.members, at, before);
       if (!group.members.length) this.#withdraw(group);
-      else if (at === 0 && !group.location) place(this.#active, group.at, group);
+      else if (at === 0 && !group.location) place(this.#active, group.at, group, before);
       return;
     }
-    const { bucket, key } = location;
-    bucket.nodes.delete(key);
-    if (!bucket.nodes.size) {
+    const { nodes } = location;
+    const last = nodes.pop()!;
+    if (at < nodes.length) {
+      nodes[at] = last;
+      last.at = at;
+    }
+    if (!nodes.length) this.#removeLevel(location);
+  }
+
+  #removeLevel({ bucket, at, demand }: Level) {
+    detach(bucket.levels, at, smaller);
+    bucket.byDemand.delete(demand);
+    if (!bucket.levels.length) {
       this.#waiting[bucket.kind].delete(bucket.name);
       this.#dirty.delete(bucket);
     }
@@ -224,35 +238,43 @@ export class Ready {
     const index = this.#waiting[kind];
     let bucket = index.get(name);
     if (!bucket) {
-      bucket = { kind, name, nodes: new Map(), minimum: Infinity };
+      bucket = { kind, name, levels: [], byDemand: new Map() };
       index.set(name, bucket);
     }
     const demand = reason.kind === "quota" ? reason.amount : 0;
-    // Removing the smallest request may weaken this bound, never strengthen it.
-    bucket.minimum = Math.min(bucket.minimum, demand);
-    let key: Wait["key"] = demand;
-    const other = bucket.nodes.get(demand);
-    if (other && "members" in other) {
-      if ("task" in node) {
-        join(node, other);
-        return;
-      }
-      key = node; // Keep two existing heaps rather than copying their members.
-    } else if (other) {
+    let level = bucket.byDemand.get(demand);
+    if (!level) {
+      level = { bucket, demand, at: -1, nodes: [] };
+      bucket.byDemand.set(demand, level);
+      place(bucket.levels, bucket.levels.length, level, smaller);
+    }
+    // A level holds a single item or one or more groups. Keep existing
+    // group heaps separate rather than copying members when they meet.
+    const other = level.nodes[0];
+    if (other && "task" in other) {
       if ("task" in node) node = join(node);
       join(other, node);
+      level.nodes.pop();
+    } else if (other && "task" in node) {
+      join(node, other);
+      return;
     }
-    node.location = { bucket, key };
-    bucket.nodes.set(key, node);
+    node.location = level;
+    node.at = level.nodes.length;
+    level.nodes.push(node);
   }
 
   #wake(quotaBalance: (name: string) => number) {
     for (const bucket of this.#dirty) {
-      if (bucket.kind === "quota" && quotaBalance(bucket.name) < bucket.minimum) continue;
-      this.#waiting[bucket.kind].delete(bucket.name);
-      for (const node of bucket.nodes.values()) {
-        node.location = null;
-        place(this.#active, this.#active.length, node);
+      // Demand decides which levels to recheck, never the admission order.
+      const balance = bucket.kind === "quota" ? quotaBalance(bucket.name) : 0;
+      while (bucket.levels.length && bucket.levels[0]!.demand <= balance) {
+        const level = bucket.levels[0]!;
+        this.#removeLevel(level);
+        for (const node of level.nodes) {
+          node.location = null;
+          place(this.#active, this.#active.length, node, before);
+        }
       }
     }
     this.#dirty.clear();
@@ -270,7 +292,7 @@ export class Ready {
         this.#park(item, reason);
         continue;
       }
-      detach(this.#active, 0);
+      detach(this.#active, 0, before);
       this.#park(node, reason);
     }
     return undefined;

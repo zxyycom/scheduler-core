@@ -438,6 +438,41 @@ const order = (state: State) => state.admissionQueue().entries.map(row => row.id
   assert.throws(() => cleaned.queueUsage(cleaned.ticket(b.id, b.run)!, {}, "closing"), /Duplicate/);
 }
 
+// A release and a cancellation can arrive before the next selection.
+// Only affordable amounts wake, but position still decides who wins.
+{
+  const s = new State({ limits: { gpu: 3 } });
+  const owner = start(s, "owner", { gpu: 3 });
+  const worker = start(s, "worker");
+  s.edit({ add: [{ id: "large", uses: { gpu: 3 } }, { id: "medium", uses: { gpu: 2 } }] });
+  s.queueUsage(worker, { gpu: 1 }, "drop");
+  assert.equal(s.admit().delta, null);
+  assert(s.setUsage(owner, { gpu: 2 }).result.ok);
+  assert.equal(s.cancelUsage("drop").result?.status, "cancelled");
+  const parked = s.admissionChecks;
+  assert.equal(s.admit().delta, null);
+  assert(s.setUsage(owner, { gpu: 3 }).result.ok);
+  assert.equal(s.admissionChecks, parked, "nothing else fits one unit");
+
+  s.queueUsage(worker, { gpu: 2 }, "join");
+  assert.equal(s.admit().delta, null);
+  s.edit({ revision: s.revision, move: [{ target: usage(worker, "join"), before: initial("medium") }] });
+  assert(s.setUsage(owner, { gpu: 1 }).result.ok);
+  const before = s.admissionChecks;
+  assert.equal(s.admit(undefined, ["join"]).delta, null);
+  assert(s.admissionChecks - before <= 2, "only the two-unit requests may fit");
+  assert.equal(s.admit().result?.id, "worker");
+  assert.equal(s.admit().delta, null);
+  s.settle(worker);
+  s.settle(owner);
+  for (const id of ["large", "medium"]) {
+    const ticket = s.admit().result;
+    assert(ticket && ticket.id === id);
+    s.settle(ticket);
+  }
+  assert.equal(s.usage().quotas.gpu.used, 0);
+}
+
 // Model the same release schedule with notify-all retries and one explicit
 // registration per ticket. The initial holder blocks every first attempt.
 function compete(size: number, mode: "retry" | "queued" | "reverse") {
