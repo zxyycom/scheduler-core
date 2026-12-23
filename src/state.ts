@@ -70,7 +70,7 @@ export class State {
   #initial: InitialCapacity;
   #overCapacity = new Set<string>();
   #claims = new Map<string, Claims>();
-  #retryFacts: Map<Candidate, UsageRetry[number]> | undefined;
+  #retryFacts?: WeakMap<Candidate, { task: Candidate["task"]; keys: UsageRetry[number] }>;
   #admissionChecks = 0;
   #run = 0;
   #revision = 0;
@@ -143,7 +143,6 @@ export class State {
     }
     const result = plan.publish();
     this.#claims.clear();
-    this.#retryFacts = undefined;
     this.#revision = delta.revision;
     this.#identity = delta.identity!;
     this.#previews = undefined;
@@ -1079,18 +1078,19 @@ export class State {
     return total;
   }
 
-  // The same candidate can contribute to many different pools. Expand its
-  // constraints only once. A replacement declares only its net increases.
+  // Only the keys survive a commit, never a claim or eligibility decision.
+  // Ready.retarget can replace a live candidate's declaration in place.
+  // Key by the candidate so finished tasks do not keep these lists alive.
   #retryKeys(candidate: Candidate) {
-    const facts = this.#retryFacts ??= new Map<Candidate, UsageRetry[number]>();
-    const cached = facts.get(candidate);
-    if (cached) return cached;
     const { task } = candidate;
+    this.#retryFacts ??= new WeakMap();
+    const cached = this.#retryFacts.get(candidate);
+    if (cached?.task === task) return cached.keys;
     const keys = [`task:${task.id}`];
     for (const name of Object.keys(task.uses)) keys.push(`quota:${name}`);
     for (const name of distinct(task.requires)) keys.push(`condition:${name}`);
     for (const name of distinct(task.mutex)) keys.push(`mutex:${name}`);
-    facts.set(candidate, Object.freeze(keys));
+    this.#retryFacts.set(candidate, { task, keys: Object.freeze(keys) });
     return keys;
   }
 

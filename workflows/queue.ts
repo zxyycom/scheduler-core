@@ -244,6 +244,7 @@ const order = (state: State) => state.admissionQueue().entries.map(row => row.id
   assert(gpu && cpu && (both === gpu || both === cpu)); // Either pool explains the denial.
   assert.equal(s.setUsageWithRetry(b, { gpu: 2 }).retry, gpu);
   assert(gpu.length === 2 && cpu.length === 1 && gpu.includes(cpu[0]));
+  assert(gpu.includes(retry[0])); // A's keys survive the edits, not the old single-contributor proof.
   assert.equal(s.admissionChecks, checked);
   const cancel = s.cancelUsage("second", { preview: true })!;
   assert.deepEqual([...s.usageRetryChanges(cancel, [])], []);
@@ -257,6 +258,27 @@ const order = (state: State) => state.admissionQueue().entries.map(row => row.id
   const mixed = s.setUsageWithRetry(b, { gpu: 2, cpu: 1 });
   assert(!mixed.result.ok && mixed.retry === undefined);
   assert.deepEqual(mixed.result.reasons.map(r => [r.name, r.queued]).sort(), [["cpu", undefined], ["gpu", 1]]);
+}
+
+// Editing constraints in place keeps a ready slot, not its old dependency keys.
+{
+  const s = new State({ limits: { gpu: 1, cpu: 1, disk: 1 }, conditions: { old: true, next: true } });
+  const worker = start(s, "worker");
+  s.add({ id: "job", uses: { gpu: 1, cpu: 1 }, requires: ["old"] });
+  const before = s.setUsageWithRetry(worker, { gpu: 1 }).retry!;
+  const edit = s.edit({ update: [{ id: "job", uses: { gpu: 1, disk: 1 }, requires: ["next"] }] });
+  const after = s.setUsageWithRetry(worker, { gpu: 1 }).retry!;
+  function hits(delta: Delta) {
+    const changes = [...s.usageRetryChanges(delta, [])];
+    return [before, after].map(proof => changes.some(key => proof[0].includes(key)));
+  }
+  assert.deepEqual(hits(edit.delta!), [true, true]);
+  assert.deepEqual(hits(s.setCondition("old", false).delta!), [true, false]);
+  assert.deepEqual(hits(s.setLimit("cpu", 0).delta!), [true, false]);
+  assert(!s.setUsage(worker, { gpu: 1 }).result.ok);
+  assert.deepEqual(hits(s.setCondition("next", false).delta!), [false, true]);
+  assert.deepEqual(hits(s.setLimit("disk", 0).delta!), [false, true]);
+  assert(s.setUsage(worker, { gpu: 1 }).result.ok);
 }
 
 // Every edit makes the initial contender ineligible without returning any
