@@ -51,7 +51,9 @@ type Position = {
 
 // 固定需求图上按层取最小待办。共同下游出堆前，所有可能改变的上游都已定案。
 function propagatePermissions(
-  queued: Set<string>, get: (id: string) => Position, update: (id: string, row: Position) => boolean,
+  queued: Set<string>,
+  get: (id: string) => Position,
+  updatePermission: (id: string, row: Position) => boolean,
 ) {
   const heap: { id: string; level: bigint }[] = [];
   function enqueue(id: string) {
@@ -65,22 +67,27 @@ function propagatePermissions(
     }
     heap[i] = { id, level };
   }
-  for (const id of queued) enqueue(id);
-  while (heap.length) {
-    const { id } = heap[0], last = heap.pop()!;
-    if (heap.length) {
-      let i = 0;
-      while (2 * i + 1 < heap.length) {
-        let child = 2 * i + 1;
-        if (child + 1 < heap.length && heap[child + 1].level < heap[child].level) child++;
-        if (last.level <= heap[child].level) break;
-        heap[i] = heap[child];
-        i = child;
-      }
-      heap[i] = last;
+  function dequeue() {
+    const last = heap.pop();
+    if (!last || !heap.length) return last;
+    const first = heap[0];
+    let i = 0;
+    while (2 * i + 1 < heap.length) {
+      let child = 2 * i + 1;
+      if (child + 1 < heap.length && heap[child + 1].level < heap[child].level) child++;
+      if (last.level <= heap[child].level) break;
+      heap[i] = heap[child];
+      i = child;
     }
+    heap[i] = last;
+    return first;
+  }
+
+  for (const id of queued) enqueue(id);
+  for (let next = dequeue(); next; next = dequeue()) {
+    const { id } = next;
     const row = get(id);
-    if (!update(id, row)) continue;
+    if (!updatePermission(id, row)) continue;
     for (const to of row.needs.keys()) {
       if (queued.has(to)) continue;
       queued.add(to);
