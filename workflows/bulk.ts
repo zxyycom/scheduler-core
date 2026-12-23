@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { State, type TaskPatch } from "../src/state.ts";
+import { State, type TaskPatch, type UsageRequest } from "../src/state.ts";
 
 function ids(prefix: string, count: number) {
   return Array.from({ length: count }, (_, i) => prefix + i);
@@ -74,4 +74,102 @@ function ids(prefix: string, count: number) {
   const replay = State.restore(before, JSON.parse(JSON.stringify([first, second, last.delta])));
   assert.deepEqual(replay.snapshot(), s.snapshot());
   assert.equal(replay.admit().result?.id, "c");
+}
+
+// One decision over a new start, an existing wait and a later increase.
+// Both direct pauses must survive removing the work restriction.
+{
+  const s = new State({ limits: { gpu: 2 } });
+  s.edit({ add: [{ id: "a" }, { id: "b" }] });
+  const a = s.select().result!;
+  const b = s.select().result!;
+  s.queueUsage(a, { gpu: 1 }, "qa");
+  const checkpoint = s.snapshot();
+  const edit = { add: [{ id: "c" }], control: { pause: ["a", "b", "c"] } };
+  assert.throws(() => s.edit({ ...edit, control: { pause: ["a", "missing"] } }));
+  assert.throws(() => s.control({ pause: ["a"], resume: ["a"] }));
+  const preview = s.edit(edit, { preview: true });
+  assert(preview);
+  assert.deepEqual(s.snapshot(), checkpoint);
+  const pause = s.apply(preview);
+  assert.equal(s.revision, checkpoint.revision + 1);
+  assert.equal(s.control(edit.control).delta, null);
+  assert.deepEqual(s.query({ status: "paused" }), ["c"]);
+  const late = s.queueUsage(b, { gpu: 1 }, "qb");
+  assert.equal(late.result.status, "paused");
+  const queue = s.admissionQueue().entries;
+  assert.deepEqual(queue.map(row => [row.id, row.status]), [["a", "paused"], ["c", "paused"], ["b", "paused"]]);
+  assert.equal(s.admit().result, null);
+  const wait = s.pauseUsage("qa");
+  const start = s.pause(["c"]);
+  assert(wait.delta && start.delta);
+  assert.deepEqual(s.admissionQueue().entries, queue);
+  const fromLog = State.restore(checkpoint, JSON.parse(JSON.stringify([pause, late, wait, start].map(c => c.delta))));
+  for (const copy of [fromLog, s.fork(), State.restore(s.snapshot())]) {
+    assert.deepEqual(copy.snapshot(), s.snapshot());
+    assert.equal(copy.resumeUsage("qb").delta, null);
+    assert.equal(copy.pendingUsage("b")!.status, "paused");
+    const resume = copy.control({ resume: ["a", "b", "c"] });
+    assert.deepEqual(resume.result.changed, ["a", "b", "c"]);
+    assert.equal(copy.isPaused("c"), false);
+    assert.deepEqual(copy.queuedUsages().map(row => row.status), ["paused", "pending"]);
+    assert.equal(copy.get("c")!.status, "paused");
+    assert.equal(copy.admit().result?.id, "b");
+    copy.resumeUsage("qa");
+    copy.resume(["c"]);
+    assert.equal(copy.admit().result?.id, "a");
+    assert.equal(copy.admit().result?.id, "c");
+    assert.equal(copy.usage().quotas.gpu!.used, 2);
+  }
+}
+
+// A non-empty control delta is not proof that the requested move happened.
+{
+  const s = new State();
+  s.edit({ add: [{ id: "old" }, { id: "main" }], control: { pause: ["main"] } });
+  const before = s.snapshot();
+  const start = (id: string) => ({ kind: "start" as const, id });
+  const input = { revision: s.revision, control: { pause: ["old"], resume: ["main"] } };
+  const move = [{ target: start("old"), before: start("main") }];
+  const unchanged = s.edit({ ...input, move }, { preview: true });
+  assert(unchanged?.change.kind === "graph" && !unchanged.change.move.length);
+  const update = [{ id: "old", observes: { add: ["main"] } }];
+  assert.throws(() => s.edit({ ...input, move, update }), /must follow/);
+  assert.deepEqual(s.snapshot(), before);
+  const accepted = s.edit({ ...input, update, move: [{ target: start("main"), before: start("old") }] });
+  assert(accepted.delta?.change.kind === "graph" && accepted.delta.change.move.length);
+  const replay = State.restore(before, [accepted.delta]);
+  assert.deepEqual(replay.admissionQueue().entries.map(row => [row.id, row.status]), [["main", "pending"], ["old", "paused"]]);
+  assert.equal(replay.select().result?.id, "main");
+  const onlyControl = State.restore(before, [State.restore(before).edit({ ...input, move }).delta]);
+  assert.deepEqual(onlyControl.query({ status: "paused" }), ["old"]);
+  assert.deepEqual(onlyControl.admissionQueue().entries.map(row => row.id), ["old", "main"]);
+}
+
+// Pool balance alone cannot authorize an equal transfer. The sender
+// may return resources even while suspended and above the new limit.
+{
+  const s = new State({ limits: { gpu: 1 } }, "strict");
+  s.edit({ add: [{ id: "a", uses: { gpu: 1 } }, { id: "b" }] });
+  const a = s.select().result!;
+  const b = s.select().result!;
+  s.setLimit("gpu", 0);
+  s.control({ pause: ["a", "b"] });
+  const before = s.snapshot();
+  const transfer: UsageRequest[] = [{ ticket: b, uses: { gpu: 1 } }, { ticket: a, uses: {} }];
+  assert.deepEqual(s.setUsage(transfer), { result: { ok: false, paused: true, reasons: [] }, delta: null });
+  assert.deepEqual(s.snapshot(), before);
+  const resume = s.control({ resume: ["b"] });
+  const accepted = s.setUsage(transfer);
+  assert(accepted.result.ok);
+  assert.deepEqual(s.query({ uses: "gpu" }), ["b"]);
+  const restored = State.restore(before, [resume.delta, accepted.delta]);
+  assert.deepEqual(restored.snapshot(), s.snapshot());
+  restored.control({ pause: ["b"] });
+  const ticket = restored.ticket("b", b.run)!;
+  assert.equal(restored.queueUsage(ticket, {}, "release").result.status, "pending");
+  assert.equal(restored.admit().result?.id, "b");
+  assert.equal(restored.usage().quotas.gpu!.used, 0);
+  assert(restored.settle(ticket).result);
+  assert(!restored.isPaused("b"));
 }

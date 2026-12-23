@@ -26,8 +26,11 @@ export type Placement = Readonly<{ before: QueueRef } | { after: QueueRef }>;
 export type QueueMove = Placement & { readonly target: QueueRef };
 export type QueueEntry = QueueRef & { status: "pending" | "paused"; reasons: Reason[] };
 
+export type WorkControl = Readonly<{ pause?: readonly string[]; resume?: readonly string[] }>;
+
 export type Edit = {
   revision?: number;
+  control?: WorkControl;
   move?: readonly QueueMove[];
   add?: readonly Task[];
   update?: readonly TaskPatch[];
@@ -62,6 +65,7 @@ export type SnapshotData = Required<StateOptions> & {
   queue?: QueueData;
   initialCapacity?: InitialCapacity;
   initialExceeded?: string[];
+  suspended?: string[];
 };
 
 export type Snapshot = SnapshotData & {
@@ -290,13 +294,22 @@ export function readMoves(value: unknown, path: string) {
   });
 }
 
+export function readControl(input: unknown, path: string): Required<WorkControl> {
+  const raw = record(input, path, ["pause", "resume"]);
+  return {
+    pause: Object.freeze("pause" in raw ? names(raw.pause, path + ".pause") : []),
+    resume: Object.freeze("resume" in raw ? names(raw.resume, path + ".resume") : []),
+  };
+}
+
 export function readEdit(input: unknown, path = "edit") {
-  const { add = [], update = [], remove = [], move = [], revision } =
-    record(input, path, ["add", "update", "remove", "move", "revision"]);
+  const raw = record(input, path, ["add", "update", "remove", "move", "revision", "control"]);
+  const { add = [], update = [], remove = [], move = [], revision } = raw;
   const moves = readMoves(move, `${path}.move`);
   return {
     revision: revision === undefined && !moves.length ? undefined : integer(revision, `${path}.revision`),
     move: moves,
+    control: "control" in raw ? readControl(raw.control, path + ".control") : undefined,
     add: items(add, `${path}.add`).map((item, i) => definition(readTask(item, `${path}.add[${i}]`, "add"))),
     update: items(update, `${path}.update`).map((item, i) => readTask(item, `${path}.update[${i}]`, "update")),
     remove: names(remove, `${path}.remove`),
@@ -469,7 +482,7 @@ function readQueue(value: unknown): QueueData {
 
 export function readSnapshot(value: unknown): Snapshot {
   const fields = ["version", "revision", "identity", "checksum", "lastRun", "limits", "conditions", "retired", "tasks"];
-  const raw = record(value, "snapshot", [...fields, "admission", "queue", "initialCapacity", "initialExceeded"]);
+  const raw = record(value, "snapshot", [...fields, "admission", "queue", "initialCapacity", "initialExceeded", "suspended"]);
   for (const key of fields) {
     if (raw[key] === undefined) throw new TypeError(`snapshot.${key}: required field missing`);
   }
@@ -524,10 +537,19 @@ export function readSnapshot(value: unknown): Snapshot {
   if (lastRun > runs.size + retired.length) throw new Error("snapshot.lastRun exceeds possible execution count");
   const postorder = validateEdges(definitions, new Map(), new Set());
   validateHistory(tasks, postorder, sequences);
+  const suspended = "suspended" in raw ? names(raw.suspended, "snapshot.suspended") : undefined;
+  if (suspended) {
+    if (new Set(suspended).size !== suspended.length) throw new Error("snapshot.suspended: duplicate ID");
+    for (const id of suspended) {
+      const entry = tasks.get(id);
+      if (!entry || (!waiting(entry.status) && entry.status !== "running")) throw new Error(`Invalid suspended task ${id}`);
+    }
+  }
   return {
     version: raw.version, revision, identity, checksum, lastRun, retired, tasks: [...tasks.values()], admission, ...config,
     ...("queue" in raw ? { queue: readQueue(raw.queue) } : {}),
     ...(initialCapacity === "strict" || initialCapacity === "host" ? { initialCapacity } : {}),
     ...("initialExceeded" in raw && { initialExceeded: names(raw.initialExceeded, "snapshot.initialExceeded") }),
+    ...(suspended && { suspended }),
   };
 }

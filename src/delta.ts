@@ -1,7 +1,7 @@
 import { hash } from "node:crypto";
 import {
-  definition, flag, integer, items, name, names, readMoves, readPlacement, readRun, readTask, readUsageTarget, record,
-  type Definition, type Placement, type QueueMove, type Snapshot, type SnapshotData, type TaskPatch, type Uses,
+  definition, flag, integer, items, name, names, readControl, readMoves, readPlacement, readRun, readTask, readUsageTarget, record,
+  type Definition, type Placement, type QueueMove, type Snapshot, type SnapshotData, type TaskPatch, type Uses, type WorkControl,
 } from "./model.ts";
 
 export type Configuration =
@@ -15,7 +15,7 @@ export type UsageControl = "usagePaused" | "usageResumed" | "cancelled";
 export type Change = Readonly<
   | Configuration
   | { kind: "graph"; add: readonly Definition[]; update: readonly Readonly<TaskPatch>[];
-      remove: readonly string[]; blocked: readonly string[]; move: readonly QueueMove[] }
+      remove: readonly string[]; blocked: readonly string[]; move: readonly QueueMove[]; control?: Required<WorkControl> }
   | { kind: "retired" | "paused" | "pending"; ids: readonly string[] }
   | { kind: "stopped" | "initialExceeded"; ids: readonly string[]; blocked: readonly string[] }
   | { kind: "running"; id: string; run: string; policy?: true; deferred?: readonly string[] }
@@ -57,6 +57,7 @@ export function checksum(data: SnapshotData, revision: number, identity: string)
   if (data.queue) fields.push(data.queue);
   if (data.initialCapacity) fields.push(data.initialCapacity);
   if (data.initialExceeded) fields.push(data.initialExceeded);
+  if (data.suspended) fields.push({ suspended: data.suspended });
   return digest(fields);
 }
 
@@ -90,13 +91,14 @@ function readChange(value: unknown, path: string): Change {
       };
     }
     case "graph":
-      fields("add", "update", "remove", "blocked", "move");
+      fields("add", "update", "remove", "blocked", "move", ...("control" in raw ? ["control"] : []));
       return {
         kind,
         add: items(raw.add, `${path}.add`).map((row, i) => definition(readTask(row, `${path}.add[${i}]`, "snapshot"))),
         update: items(raw.update, `${path}.update`).map((row, i) => readTask(row, `${path}.update[${i}]`, "update")),
         remove: names(raw.remove, `${path}.remove`), blocked: names(raw.blocked, `${path}.blocked`),
         move: readMoves(raw.move, `${path}.move`),
+        ...("control" in raw && { control: readControl(raw.control, `${path}.control`) }),
       };
     case "retired": case "paused": case "pending":
       fields("ids");

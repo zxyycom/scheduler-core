@@ -23,6 +23,7 @@ export class UsageQueue {
   #ready: Ready;
   #tasks: ReadonlyMap<string, Entry>;
   #pools: ReadonlyMap<string, { limit: number; used: number }>;
+  #suspended: ReadonlySet<string>;
   #history = new Map<string, Registration>();
   #lastGrant = new Map<string, string>();
   #byTask = new Map<string, Set<string>>();
@@ -33,17 +34,25 @@ export class UsageQueue {
   #waitingUnits = new Map<string, number>();
   readonly residents = new Set<string>();
 
-  constructor(ready: Ready, tasks: ReadonlyMap<string, Entry>, pools: ReadonlyMap<string, { limit: number; used: number }>) {
+  constructor(
+    ready: Ready, tasks: ReadonlyMap<string, Entry>, pools: ReadonlyMap<string, { limit: number; used: number }>,
+    suspended: ReadonlySet<string>,
+  ) {
     this.#ready = ready;
     this.#tasks = tasks;
     this.#pools = pools;
+    this.#suspended = suspended;
   }
 
   get size() { return this.#active.size; }
   get used() { return this.#history.size > 0 || this.#retired.size > 0; }
-  get(requestId: string) { return this.#history.get(requestId)?.request ?? null; }
-  all() { return Array.from(this.#history.values(), row => row.request); }
+  get(requestId: string) {
+    const row = this.#history.get(requestId)?.request;
+    return row && waiting(row.status) ? this.#active.get(row.id)! : row ?? null;
+  }
+  all() { return Array.from(this.#history.keys(), id => this.get(id)!); }
   pending(id: string) { return this.#active.get(id) ?? null; }
+  paused(requestId: string) { return this.#history.get(requestId)?.request.status === "paused"; }
   increasing(name: string): Iterable<string> { return this.#byQuota.get(name) ?? []; }
 
   // Holdings cannot change while waiting. With no holdings the whole
@@ -187,8 +196,20 @@ export class UsageQueue {
     return ids;
   }
 
-  #activate(id: string, uses: Uses) {
-    this.#ready.activate({ id, uses, requires: [], mutex: [] }, "usage");
+  // History records the request's own pause only. A work restriction also
+  // blocks positive increases, even if the request arrived after the pause.
+  refresh(requestId: string) {
+    const { request } = this.#history.get(requestId)!;
+    const { id } = request;
+    const need = this.pendingNeed(request);
+    const current = this.#active.get(id);
+    const status = this.#suspended.has(id) && Object.keys(need).length ? "paused" : request.status;
+    if (current?.status === status) return current;
+    const effective = request.status === status ? request : Object.freeze({ ...request, status });
+    this.#active.set(id, effective);
+    if (status === "pending") this.#ready.activate({ id, uses: need, requires: [], mutex: [] }, "usage");
+    else this.#ready.deactivate(id);
+    return effective;
   }
 
   register(row: Registration, need: Uses | undefined) {
@@ -200,7 +221,6 @@ export class UsageQueue {
     if (!group) this.#byTask.set(id, group = new Set());
     group.add(requestId);
     if (!need) return;
-    this.#active.set(id, request);
     if (Object.keys(this.#held(id)).length) {
       this.#holders.set(id, need);
       this.#account(this.#waitingUnits, id);
@@ -210,7 +230,7 @@ export class UsageQueue {
       if (!bucket) this.#byQuota.set(key, bucket = new Set());
       bucket.add(id);
     }
-    if (status === "pending") this.#activate(id, need);
+    this.refresh(requestId);
   }
 
   transition(requestId: string, status: Exclude<QueuedUsage["status"], "deadlock">, statusAt: number) {
@@ -222,9 +242,7 @@ export class UsageQueue {
     if (status === "granted") this.#lastGrant.set(id, requestId);
     const need = this.pendingNeed(row.request);
     if (waiting(status)) {
-      this.#active.set(id, request);
-      if (status === "pending") this.#activate(id, need);
-      else this.#ready.deactivate(id);
+      return this.refresh(requestId);
     } else {
       this.#ready.leave(id);
       this.#active.delete(id);

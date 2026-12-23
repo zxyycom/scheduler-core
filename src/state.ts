@@ -2,7 +2,7 @@ import {
   changedFields, definition, edgeDiff, flag, integer, items, name, names, options, readEdit, readPlacement, readSnapshot, readUses, record,
   relations, sameUses, statusOf, unsuccessful, validateEdges, waiting,
   type Definition, type Edit, type Entry, type InitialCapacity, type Query, type QueuedUsage, type QuotaReason, type Reason, type Relation,
-  type Placement, type QueueEntry, type QueueRef, type Snapshot, type SnapshotData, type StateOptions, type Status, type Task, type TaskPatch, type Uses,
+  type Placement, type QueueEntry, type QueueRef, type Snapshot, type SnapshotData, type StateOptions, type Status, type Task, type TaskPatch, type Uses, type WorkControl,
 } from "./model.ts";
 import {
   checkpoint, checksum, deltaFor, readDelta,
@@ -14,7 +14,7 @@ import { checkOrder, relocate, topological } from "./order.ts";
 
 export type {
   EdgeDiff, Edit, Entry, InitialCapacity, Placement, Query, QueueEntry, QueueMove, QueueRef,
-  QueuedUsage, Reason, Snapshot, StateOptions, Status, Task, TaskPatch, Uses,
+  QueuedUsage, Reason, Snapshot, StateOptions, Status, Task, TaskPatch, Uses, WorkControl,
 } from "./model.ts";
 export type { Change, Commit, Delta, Mutation, Preview } from "./delta.ts";
 export type { UsageStall } from "./queue.ts";
@@ -23,7 +23,7 @@ export type Policy = (eligible: readonly string[]) => string | null;
 export type Ticket = Readonly<{ id: string; run: string }>;
 export type UsageRequest = Readonly<{ ticket: Ticket; uses: Uses }>;
 type Shortage = QuotaReason<number | string>;
-export type UsageResult = { ok: true } | { ok: false; reasons: Shortage[] };
+export type UsageResult = { ok: true } | { ok: false; paused?: true; reasons: Shortage[] };
 
 type Pool = { limit: number; used: number };
 type Bucket = Map<string, number>;
@@ -34,7 +34,7 @@ type BatchUsage<P extends Mode> = [requests: readonly UsageRequest[], mode?: P];
 type Pending<T> = { change: Change; publish: () => T };
 type Plan<T> = Pending<T> | { change: null; result: T };
 type GraphChange = Extract<Change, { kind: "graph" }>;
-type Graph = Pick<GraphChange, "add" | "update" | "remove" | "move">;
+type Graph = Pick<GraphChange, "add" | "update" | "remove" | "move" | "control">;
 
 function isUsageBatch(args: SingleUsage<Mode> | BatchUsage<Mode>): args is BatchUsage<Mode> {
   return Array.isArray(args[0]);
@@ -61,8 +61,9 @@ export class State {
   #byStatus = new Map<Status, Set<string>>();
   #reverse = new Map<Relation, Map<string, Bucket>>();
   #running = new Map<string, Ticket>();
+  #suspended = new Set<string>();
   #ready = new Ready(id => this.#entry(id));
-  #queue = new UsageQueue(this.#ready, this.#tasks, this.#pools);
+  #queue = new UsageQueue(this.#ready, this.#tasks, this.#pools, this.#suspended);
   #initial: InitialCapacity;
   #overCapacity = new Set<string>();
   #claims = new Map<string, number>();
@@ -233,14 +234,27 @@ export class State {
     }
   }
 
-  #status(entry: Entry, status: Status) {
-    const { id } = entry.task;
-    if (!waiting(status)) this.#overCapacity.delete(id);
-    this.#byStatus.get(entry.status)?.delete(id);
+  // Store only the start's own status in the entry. The status index, Ready
+  // and public views all observe the combination of both pause sources.
+  #effective(entry: Entry): Entry {
+    return entry.status === "pending" && this.#suspended.has(entry.task.id) ? { ...entry, status: "paused" } : entry;
+  }
+
+  #indexStatus(id: string, status: Status) {
     let members = this.#byStatus.get(status);
     if (!members) this.#byStatus.set(status, members = new Set());
     members.add(id);
+  }
+
+  #status(entry: Entry, status: Status) {
+    const { id } = entry.task;
+    this.#byStatus.get(this.#effective(entry).status)?.delete(id);
+    if (!waiting(status)) {
+      this.#overCapacity.delete(id);
+      if (status !== "running") this.#suspended.delete(id);
+    }
     entry.status = status;
+    this.#indexStatus(id, this.#effective(entry).status);
   }
 
   #index(id: string, old?: Definition, next?: Definition, patch?: TaskPatch) {
@@ -307,7 +321,8 @@ export class State {
       this.#queue.drop(id);
       this.#overCapacity.delete(id);
       this.#index(id, entry.task);
-      this.#byStatus.get(entry.status)!.delete(id);
+      this.#byStatus.get(this.#effective(entry).status)!.delete(id);
+      this.#suspended.delete(id);
       this.#tasks.delete(id);
       this.#retired.add(id);
     }
@@ -339,8 +354,7 @@ export class State {
     throw new Error(`Invalid admission request for ${ref.id}`);
   }
 
-  #planOrder({ add, update, blocked, move }: GraphChange, changes: Map<string, Definition>, removed: Set<string>) {
-    const excluded = new Set([...blocked, ...removed]);
+  #planOrder({ add, update, move }: GraphChange, changes: Map<string, Definition>, excluded: Set<string>) {
     const start = (id: string) => this.#queue.pending(id) ? undefined : changes.get(id) ?? this.#entry(id).task;
     const added = add.map(task => task.id).filter(id => !excluded.has(id));
     const current = () => Array.from(this.#ready.ids()).filter(id => !excluded.has(id));
@@ -372,7 +386,45 @@ export class State {
     return () => { for (const id of tail) this.#ready.append(id); };
   }
 
-  #edit({ add, update, remove, move }: Graph): Plan<{ changed: string[]; removed: string[]; blocked: string[] }> {
+  isPaused(id: string) { return this.#suspended.has(id); }
+
+  control<P extends Mode = undefined>(input: WorkControl, mode?: P) {
+    return this.edit<P>({ control: input }, mode);
+  }
+
+  #controlChanges(input: Required<WorkControl>, changes: Map<string, Definition>, excluded: Set<string>) {
+    const seen = new Set<string>();
+    const select = (ids: readonly string[], pause: boolean) => Object.freeze(ids.filter(id => {
+      if (seen.has(id)) throw new Error(`control: duplicate target ${id}`);
+      seen.add(id);
+      const status = this.#tasks.get(id)?.status;
+      if (excluded.has(id) || (status ? !waiting(status) && status !== "running" : !changes.has(id))) {
+        throw new Error(`control: invalid target ${id}`);
+      }
+      return this.#suspended.has(id) !== pause;
+    }));
+    const pause = select(input.pause, true);
+    const resume = select(input.resume, false);
+    return pause.length || resume.length ? Object.freeze({ pause, resume }) : undefined;
+  }
+
+  #control(ids: readonly string[], pause: boolean, refresh: Set<string>) {
+    for (const id of ids) {
+      if (pause) this.#suspended.add(id);
+      else this.#suspended.delete(id);
+      const entry = this.#entry(id);
+      if (entry.status === "pending") {
+        this.#byStatus.get(pause ? "pending" : "paused")!.delete(id);
+        this.#indexStatus(id, pause ? "paused" : "pending");
+        refresh.add(id);
+      } else if (entry.status === "running") {
+        const row = this.#queue.pending(id);
+        if (row) this.#queue.refresh(row.requestId);
+      }
+    }
+  }
+
+  #edit({ add, update, remove, move, control: input }: Graph): Plan<{ changed: string[]; removed: string[]; blocked: string[] }> {
     const removed = this.#targets(remove, "edit.remove", true);
     const changes = new Map<string, Definition>();
     const patches = new Map<string, Readonly<TaskPatch>>();
@@ -436,16 +488,25 @@ export class State {
       }
     }
     const blocked = seeds.size ? this.#blocked([], seeds, { removed, replaced, incoming, orders }) : [];
+    const excluded = new Set([...blocked, ...removed]);
+    const control = input && this.#controlChanges(input, changes, excluded);
+    if (control) {
+      for (const id of control.pause) changed.add(id);
+      for (const id of control.resume) changed.add(id);
+    }
     const change: GraphChange = {
       kind: "graph", add: Object.freeze(add), update: Object.freeze([...patches.values()]),
       remove: Object.freeze(remove), blocked: Object.freeze(blocked), move: Object.freeze(move),
+      ...(control && { control }),
     };
-    const publishOrder = this.#planOrder(change, changes, removed);
-    if (!changes.size && !removed.size && !publishOrder) {
+    const publishOrder = this.#planOrder(change, changes, excluded);
+    if (!changes.size && !removed.size && !publishOrder && !control) {
       return { change: null, result: { changed: [...changed], removed: [], blocked: [] } };
     }
     return {
-      change,
+      // A combined control preview must distinguish a real move from
+      // a control-only change. Preserve the original format for old edits.
+      change: control && !publishOrder && move.length ? { ...change, move: Object.freeze([]) } : change,
       publish: () => {
         this.#drop(removed);
         for (const [id, task] of changes) {
@@ -464,7 +525,11 @@ export class State {
         }
         this.#finish([], blocked, refresh);
         publishOrder?.();
-        for (const id of refresh) this.#ready.refresh(this.#entry(id));
+        if (control) {
+          this.#control(control.pause, true, refresh);
+          this.#control(control.resume, false, refresh);
+        }
+        for (const id of refresh) this.#ready.refresh(this.#effective(this.#entry(id)));
         return { changed: [...changed], removed: [...removed], blocked: [...blocked] };
       },
     };
@@ -509,7 +574,7 @@ export class State {
         for (const id of changed) {
           const entry = this.#entry(id);
           this.#status(entry, status);
-          this.#ready.refresh(entry);
+          this.#ready.refresh(this.#effective(entry));
         }
         return [...changed];
       },
@@ -585,7 +650,7 @@ export class State {
       for (const kind of ["dependsOn", "observes"] as const) {
         if (kind === "dependsOn" && this.#entry(id).status !== "succeeded") continue;
         for (const [source, count] of this.#reverse.get(kind)!.get(id) ?? []) {
-          if (!refreshed?.has(source) && this.#entry(source).status === "pending") {
+          if (!refreshed?.has(source) && this.#byStatus.get("pending")?.has(source)) {
             this.#ready.release(source, count);
           }
         }
@@ -595,7 +660,7 @@ export class State {
 
   get(id: string): Entry | null {
     const entry = this.#tasks.get(id);
-    return entry ? { ...entry } : null;
+    return entry ? { ...this.#effective(entry) } : null;
   }
 
   #matching(query: Query, entries?: Entry[]): number {
@@ -696,7 +761,7 @@ export class State {
     const delivery = this.#delivery(deferred);
     const entries: QueueEntry[] = [];
     for (const id of this.#ready.ids()) {
-      const entry = this.#entry(id);
+      const entry = this.#effective(this.#entry(id));
       const request = this.#queue.pending(id);
       const status = request?.status ?? entry.status;
       if (status !== "pending" && status !== "paused") throw new Error(`Invalid admission status for ${id}`);
@@ -718,7 +783,7 @@ export class State {
   }
 
   diagnose(id: string): Reason[] {
-    return [...this.#reasons(this.#entry(id))];
+    return [...this.#reasons(this.#effective(this.#entry(id)))];
   }
 
   #quotaBalance(name: string) {
@@ -930,7 +995,7 @@ export class State {
         if (order) this.#ready.reorder(order);
         else if (need) this.#ready.append(id);
         this.#queue.register({ queuedAt, request, statusAt: queuedAt }, need);
-        return request;
+        return this.#queue.get(requestId)!;
       },
     };
   }
@@ -950,7 +1015,8 @@ export class State {
   #controlUsage(kind: UsageControl, requestId: string): Plan<QueuedUsage | null> {
     const current = this.#queue.get(requestId);
     const status = kind === "usagePaused" ? "paused" : kind === "usageResumed" ? "pending" : "cancelled";
-    if (!current || current.status === status || !waiting(current.status)) {
+    if (!current || !waiting(current.status) ||
+        (status !== "cancelled" && this.#queue.paused(requestId) === (status === "paused"))) {
       return { change: null, result: current };
     }
     return {
@@ -1036,6 +1102,7 @@ export class State {
   ): Plan<UsageResult> {
     const seen = new Set<string>();
     const update: UsageUpdate[] = [];
+    let paused = false;
     // A transfer may exceed the safe integer range midway, even when its net change is zero.
     const net = new Map<string, bigint>();
     for (const [i, row] of requests.entries()) {
@@ -1050,8 +1117,12 @@ export class State {
       this.#checkQuotas(row, path);
       update.push(Object.freeze(row));
       for (const [key, n] of Object.entries(before)) net.set(key, (net.get(key) ?? 0n) - BigInt(n));
-      for (const [key, n] of Object.entries(uses)) net.set(key, (net.get(key) ?? 0n) + BigInt(n));
+      for (const [key, n] of Object.entries(uses)) {
+        if (this.#suspended.has(id) && (!Object.hasOwn(before, key) || n > before[key]!)) paused = true;
+        net.set(key, (net.get(key) ?? 0n) + BigInt(n));
+      }
     }
+    if (paused) return { change: null, result: { ok: false, paused: true, reasons: [] } };
     if (!update.length) return { change: null, result: { ok: true } };
 
     const reasons: Shortage[] = [];
@@ -1143,6 +1214,7 @@ export class State {
       ...(queue && { queue }),
       ...(this.#initial !== "auto" && { initialCapacity: this.#initial }),
       ...(initialExceeded.length && { initialExceeded }),
+      ...(this.#suspended.size && { suspended: [...this.#suspended] }),
     };
   }
 
@@ -1197,6 +1269,7 @@ export class State {
         }
         const plan = this.#setUsage(change.update, { batchPath: target });
         if (!plan.change && !plan.result.ok) {
+          if (plan.result.paused) throw new Error(`${target}: suspended task cannot increase usage`);
           const quotas = plan.result.reasons.map(reason => reason.name);
           throw new Error(`${target}: insufficient quota for net increase: ${quotas.join(", ")}`);
         }
@@ -1225,6 +1298,7 @@ export class State {
     state.#identity = identity;
     state.#run = snapshot.lastRun;
     state.#retired = new Set(snapshot.retired);
+    for (const id of snapshot.suspended ?? []) state.#suspended.add(id);
     for (const entry of snapshot.tasks) {
       const { task, status } = entry;
       state.#checkQuotas(task);
@@ -1244,7 +1318,7 @@ export class State {
     const ids = snapshot.admission.map(ref => ref.id);
     for (const id of ids) state.#ready.append(id);
     for (const entry of snapshot.tasks) {
-      state.#ready.refresh(entry);
+      state.#ready.refresh(state.#effective(entry));
       if (initial !== "host" && waiting(entry.status) && state.#overLimit(entry.task) !== undefined) {
         state.#overCapacity.add(entry.task.id);
       }

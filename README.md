@@ -85,5 +85,6 @@ console.log(restored.next()); // 1_200_000，第 20 分钟
 | 任务已发出，图和占用还能怎样变？ | [在线改图](docs/decisions/261214-rebuild-for-dynamic-graphs.md)与[宿主驱动、按声明调整占用](docs/decisions/261215-adjust-running-usage.md) |
 | 哪些变化可以保存，哪些只能在原实例提交？ | [状态增量与预演](docs/decisions/261214-return-state-deltas-to-host.md) |
 | 初次派发与在途调额怎样竞争？ | [关系反查](docs/decisions/261214-share-sparse-relation-index.md)、[拓扑队列与实时准入](docs/decisions/261222-order-admission-by-topology.md) |
+| 暂停工作、暂停申请与降低容量有什么区别？ | [独立的限制和接收资格](docs/decisions/261223-separate-work-and-request-pauses.md) |
 
 历史参考：[接口走查（8a788a4）](docs/resources/state-walkthrough.md) · [用本仓历史复跑准入实验](docs/resources/replay-admission.md)。
