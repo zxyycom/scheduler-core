@@ -17,11 +17,12 @@ export type Blocker =
   | { kind: "condition" | "mutex" | "delivery"; name: string }
   | { kind: "quota"; name: string; amount: number };
 
-// A linked node is either in the active heap (null), in a waiting bucket,
+// A linked node is either in the active heap (null), at a waiting level,
 // or in a group. Only individual items can belong to a group.
-type Level = { bucket: Bucket; demand: number; at: number; nodes: Node[] };
-type Item = Candidate & { at: number; location: Group | Level | null };
-type Group = { members: Item[]; common: Set<string>; at: number; location: Level | null };
+type Indexed = { at: number };
+type Level = Indexed & { bucket: Bucket; demand: number; nodes: Node[] };
+type Item = Indexed & Candidate & { location: Group | Level | null };
+type Group = Indexed & { members: Item[]; common: Set<string>; location: Level | null };
 type Node = Item | Group;
 type Bucket = {
   kind: Blocker["kind"];
@@ -31,47 +32,51 @@ type Bucket = {
 };
 
 function head(node: Node): Item {
-  return "members" in node ? node.members[0]! : node;
+  return "members" in node ? node.members[0] : node;
 }
 
-function before(a: Node, b: Node) {
+function earlierInQueue(a: Node, b: Node) {
   return rank(head(a), head(b)) < 0;
 }
 
-function smaller(a: Level, b: Level) {
+function lowerDemand(a: Level, b: Level) {
   return a.demand < b.demand;
 }
 
-function place<T extends { at: number }>(heap: T[], index: number, item: T, before: (a: T, b: T) => boolean, root = 0) {
-  const put = (at: number, value: T) => {
-    heap[at] = value;
-    value.at = at;
-  };
+function put<T extends Indexed>(items: T[], index: number, item: T) {
+  items[index] = item;
+  item.at = index;
+}
+
+function placeInHeap<T extends Indexed>(heap: T[], index: number, item: T, before: (a: T, b: T) => boolean, root = 0) {
   while (index > root) {
     const parent = Math.floor((index - 1) / 2);
-    if (!before(item, heap[parent]!)) break;
-    put(index, heap[parent]!);
+    if (!before(item, heap[parent])) break;
+    put(heap, index, heap[parent]);
     index = parent;
   }
   while (2 * index + 1 < heap.length) {
     let child = 2 * index + 1;
     const right = heap[child + 1];
-    if (right && before(right, heap[child]!)) child++;
-    if (!before(heap[child]!, item)) break;
-    put(index, heap[child]!);
+    if (right && before(right, heap[child])) child++;
+    if (!before(heap[child], item)) break;
+    put(heap, index, heap[child]);
     index = child;
   }
-  put(index, item);
+  put(heap, index, item);
 }
 
 function heapify(heap: Node[]) {
-  for (let i = Math.floor(heap.length / 2) - 1; i >= 0; i--) place(heap, i, heap[i]!, before, i);
+  for (let i = Math.floor(heap.length / 2) - 1; i >= 0; i--) placeInHeap(heap, i, heap[i], earlierInQueue, i);
 }
 
-function detach<T extends { at: number }>(heap: T[], index: number, before: (a: T, b: T) => boolean) {
-  heap[index]!.at = -1;
-  const last = heap.pop()!;
-  if (index < heap.length) place(heap, index, last, before);
+// Level members are unordered. A heap must also restore its order after a swap.
+function detach<T extends Indexed>(items: T[], index: number, before: ((a: T, b: T) => boolean) | null) {
+  items[index].at = -1;
+  const last = items.pop();
+  if (!last || index >= items.length) return;
+  if (before) placeInHeap(items, index, last, before);
+  else put(items, index, last);
 }
 
 function declarationKey(reason: Blocker) {
@@ -93,7 +98,7 @@ function join(item: Item, group?: Group): Group {
   if (group) group.common = common;
   else group = { at: -1, location: null, members: [], common };
   item.location = group;
-  place(group.members, group.members.length, item, before);
+  placeInHeap(group.members, group.members.length, item, earlierInQueue);
   return group;
 }
 
@@ -179,7 +184,7 @@ export class Ready {
     if (!item) return;
     this.#withdraw(item);
     item.task = entry.task;
-    place(this.#active, this.#active.length, item, before);
+    placeInHeap(this.#active, this.#active.length, item, earlierInQueue);
   }
 
   release(id: string, count: number): void {
@@ -192,7 +197,7 @@ export class Ready {
   activate(task: Candidate["task"], kind: Candidate["kind"]) {
     const item: Item = { task, kind, slot: this.#slot(task.id), at: -1, location: null };
     this.#items.set(task.id, item);
-    place(this.#active, this.#active.length, item, before);
+    placeInHeap(this.#active, this.#active.length, item, earlierInQueue);
   }
 
   candidate(id: string): Candidate | undefined { return this.#items.get(id); }
@@ -207,25 +212,20 @@ export class Ready {
   #withdraw(node: Node): void {
     const { location, at } = node;
     node.location = null;
-    if (!location) return detach(this.#active, at, before);
+    if (!location) return detach(this.#active, at, earlierInQueue);
     if ("members" in location) {
       const group = location;
-      detach(group.members, at, before);
+      detach(group.members, at, earlierInQueue);
       if (!group.members.length) this.#withdraw(group);
-      else if (at === 0 && !group.location) place(this.#active, group.at, group, before);
+      else if (at === 0 && !group.location) placeInHeap(this.#active, group.at, group, earlierInQueue);
       return;
     }
-    const { nodes } = location;
-    const last = nodes.pop()!;
-    if (at < nodes.length) {
-      nodes[at] = last;
-      last.at = at;
-    }
-    if (!nodes.length) this.#removeLevel(location);
+    detach(location.nodes, at, null);
+    if (!location.nodes.length) this.#removeLevel(location);
   }
 
   #removeLevel({ bucket, at, demand }: Level) {
-    detach(bucket.levels, at, smaller);
+    detach(bucket.levels, at, lowerDemand);
     bucket.byDemand.delete(demand);
     if (!bucket.levels.length) {
       this.#waiting[bucket.kind].delete(bucket.name);
@@ -246,7 +246,7 @@ export class Ready {
     if (!level) {
       level = { bucket, demand, at: -1, nodes: [] };
       bucket.byDemand.set(demand, level);
-      place(bucket.levels, bucket.levels.length, level, smaller);
+      placeInHeap(bucket.levels, bucket.levels.length, level, lowerDemand);
     }
     // A level holds a single item or one or more groups. Keep existing
     // group heaps separate rather than copying members when they meet.
@@ -260,20 +260,20 @@ export class Ready {
       return;
     }
     node.location = level;
-    node.at = level.nodes.length;
-    level.nodes.push(node);
+    put(level.nodes, level.nodes.length, node);
   }
 
   #wake(quotaBalance: (name: string) => number) {
     for (const bucket of this.#dirty) {
       // Demand decides which levels to recheck, never the admission order.
       const balance = bucket.kind === "quota" ? quotaBalance(bucket.name) : 0;
-      while (bucket.levels.length && bucket.levels[0]!.demand <= balance) {
-        const level = bucket.levels[0]!;
+      while (bucket.levels.length) {
+        const level = bucket.levels[0];
+        if (level.demand > balance) break;
         this.#removeLevel(level);
         for (const node of level.nodes) {
           node.location = null;
-          place(this.#active, this.#active.length, node, before);
+          placeInHeap(this.#active, this.#active.length, node, earlierInQueue);
         }
       }
     }
@@ -283,7 +283,7 @@ export class Ready {
   first(probe: (entry: Candidate) => Blocker | null, quotaBalance: (name: string) => number): Candidate | undefined {
     if (this.#dirty.size) this.#wake(quotaBalance);
     while (this.#active.length) {
-      const node = this.#active[0]!;
+      const node = this.#active[0];
       const item = head(node);
       const reason = probe(item);
       if (!reason) return item;
@@ -292,7 +292,7 @@ export class Ready {
         this.#park(item, reason);
         continue;
       }
-      detach(this.#active, 0, before);
+      detach(this.#active, 0, earlierInQueue);
       this.#park(node, reason);
     }
     return undefined;

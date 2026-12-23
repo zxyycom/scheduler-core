@@ -447,11 +447,10 @@ const order = (state: State) => state.admissionQueue().entries.map(row => row.id
   s.edit({ add: [{ id: "large", uses: { gpu: 3 } }, { id: "medium", uses: { gpu: 2 } }] });
   s.queueUsage(worker, { gpu: 1 }, "drop");
   assert.equal(s.admit().delta, null);
+  const parked = s.admissionChecks;
   assert(s.setUsage(owner, { gpu: 2 }).result.ok);
   assert.equal(s.cancelUsage("drop").result?.status, "cancelled");
-  const parked = s.admissionChecks;
   assert.equal(s.admit().delta, null);
-  assert(s.setUsage(owner, { gpu: 3 }).result.ok);
   assert.equal(s.admissionChecks, parked, "nothing else fits one unit");
 
   s.queueUsage(worker, { gpu: 2 }, "join");
@@ -461,7 +460,8 @@ const order = (state: State) => state.admissionQueue().entries.map(row => row.id
   const before = s.admissionChecks;
   assert.equal(s.admit(undefined, ["join"]).delta, null);
   assert(s.admissionChecks - before <= 2, "only the two-unit requests may fit");
-  assert.equal(s.admit().result?.id, "worker");
+  assert.partialDeepStrictEqual(s.admit().result, { ...worker, requestId: "join", status: "granted" });
+  assert.equal(s.usage().quotas.gpu.used, 3);
   assert.equal(s.admit().delta, null);
   s.settle(worker);
   s.settle(owner);
