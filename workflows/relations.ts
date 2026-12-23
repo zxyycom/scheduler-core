@@ -109,11 +109,10 @@ test("同一对端点撤完旧来源再补入新来源，整次提交后才可�
   graph.apply(replace);
   assert.deepEqual(graph.demands("A"), [second, third]);
   assert.deepEqual(graph.needers("W"), ["A"]);
-  const restored = Relations.restore(graph.snapshot());
-  const result = restored.edit({ needs: [pair, { ...second, remove: true }], settle: [{ id: "A", ok: true }] });
+  const result = graph.edit({ needs: [pair, { ...second, remove: true }], settle: [{ id: "A", ok: true }] });
   assert.deepEqual(result.lost, ["W"]);
-  assert.deepEqual(restored.demands("A"), []);
-  assert.deepEqual(restored.needers("W"), []);
+  assert.deepEqual(graph.demands("A"), []);
+  assert.deepEqual(graph.needers("W"), []);
 });
 
 test("同次查环只看未解除的条件；预演、拒绝和手动提前解除不会漏改反查", () => {
@@ -133,10 +132,10 @@ test("同次查环只看未解除的条件；预演、拒绝和手动提前解�
   assert.deepEqual(graph.apply(plan).released, []);
   assert.throws(() => graph.apply(stale), /preview/);
   assert.deepEqual(graph.holding("old"), [{ source: "group", until: ["B"] }]);
-  const restored = Relations.restore(graph.snapshot());
-  const done = restored.edit({ holds: [{ ...group, remove: true }], settle: [{ id: "B", ok: true }] });
+  const done = graph.edit({ holds: [{ ...group, remove: true }] });
   assert.deepEqual(done.released, [group]);
-  assert(restored.allowed("old"));
+  assert(graph.allowed("old"));
+  graph.edit({ remove: ["B"] }); // 若提前解除漏拆 B 的反查，会因仍被引用而拒绝。
 });
 
 test("改动前后置和等待反查后，同次结算按原项再新增项推进，拒绝不留半条边", () => {
@@ -154,13 +153,11 @@ test("改动前后置和等待反查后，同次结算按原项再新增项推�
     holds: [{ id: "old", source: "remove", remove: true }, hold("short", "P"), manual, hold("new", "Q")],
     settle: [{ id: "P", ok: false }],
   };
-  const stale = graph.preview({ settle: [{ id: "Q", ok: true }] });
   const plan = graph.preview(edit);
   assert.throws(() => graph.edit({ ...edit, holds: [...edit.holds, { id: "Q", source: "loop", until: "both" }] }), /cycle/);
   assert.deepEqual(graph.snapshot(), before);
   assert.deepEqual(graph.successors("P"), ["first", "both", "requires"]);
   const result = graph.apply(plan);
-  assert.throws(() => graph.apply(stale), /preview/);
   assert.deepEqual(result.ready, ["first", "late"]);
   assert.deepEqual(result.blocked, [{ id: "requires", by: "P" }]);
   assert.deepEqual(result.released, [{ id: "old", source: "remove" }, { id: "old", source: "auto" }]);
@@ -169,13 +166,15 @@ test("改动前后置和等待反查后，同次结算按原项再新增项推�
   assert.deepEqual(graph.prerequisites("both"), { dependsOn: [], observes: ["Q"] });
   assert.deepEqual(graph.holding("old").map(row => row.source), ["keep", "manual", "new"]);
 
-  const restored = Relations.restore(graph.snapshot());
-  const done = restored.edit({ settle: [{ id: "Q", ok: true }] });
-  assert.deepEqual(done.ready, ["both"]);
-  assert.deepEqual(done.released, [{ id: "old", source: "keep" }, { id: "old", source: "new" }]);
-  assert.equal(restored.allowed("old"), false);
-  restored.edit({ holds: [{ ...manual, remove: true }] });
-  assert.equal(restored.hasHolds, false);
+  // 恢复会重建反查，不能只在恢复后验证新登记的来源。
+  for (const state of [graph, Relations.restore(graph.snapshot())]) {
+    const done = state.edit({ settle: [{ id: "Q", ok: true }] });
+    assert.deepEqual(done.ready, ["both"]);
+    assert.deepEqual(done.released, [{ id: "old", source: "keep" }, { id: "old", source: "new" }]);
+    assert.equal(state.allowed("old"), false);
+    state.edit({ holds: [{ ...manual, remove: true }] });
+    assert.equal(state.hasHolds, false);
+  }
 });
 
 test("明确停止优先；失败只阻断成功后继，结束观察等齐；已结束的位置仍保留未到期的整组等待", () => {

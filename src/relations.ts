@@ -32,6 +32,7 @@ export type RelationSnapshot = {
 };
 
 type Demands = Map<string, Set<string>>;
+type ConditionalHold = Cause & { until: Set<string> };
 type Position = {
   onDemand: boolean;
   ok?: boolean;
@@ -41,10 +42,58 @@ type Position = {
   needs: Demands;
   needers: Demands;
   holds: Map<string, Set<string> | undefined>;
-  releases: Map<string, Cause>;
+  releases: Map<string, ConditionalHold>;
   needed: boolean;
   allowed: boolean;
 };
+
+// 每类索引独立暂存，避免把正反向的不同值混在一张表里。
+// null 只表示删除；false（结束观察）和 undefined（手动暂停）都是有效值。
+class IndexEdits<Value, Index extends Map<string, Value> | Set<string> = Map<string, Value>> {
+  #edits = new Map<Index, { size: number; changes: Map<string, Value | null> }>();
+
+  get changed() { return this.#edits.size > 0; }
+
+  stage(index: Index, key: string, value: Value | null) {
+    let edit = this.#edits.get(index);
+    if (!edit) {
+      edit = { size: index.size, changes: new Map() };
+      this.#edits.set(index, edit);
+    }
+    const present = edit.changes.has(key) ? edit.changes.get(key) !== null : index.has(key);
+    if (value === null && present) edit.size--;
+    if (value !== null && !present) edit.size++;
+    edit.changes.set(key, value);
+    return edit.size;
+  }
+
+  size(index: Index) {
+    return this.#edits.get(index)?.size ?? index.size;
+  }
+
+  get(index: Index & Map<string, Value>, key: string) {
+    const changes = this.#edits.get(index)?.changes;
+    return changes?.has(key) ? changes.get(key) ?? undefined : index.get(key);
+  }
+
+  // 原成员保序，新增成员按本次编辑的登记顺序追加。
+  *keys(index: Index) {
+    const changes = this.#edits.get(index)?.changes;
+    if (!changes) return yield* index.keys();
+    for (const key of index.keys()) if (changes.get(key) !== null) yield key;
+    for (const [key, value] of changes) if (value !== null && !index.has(key)) yield key;
+  }
+
+  publish() {
+    for (const [index, { changes }] of this.#edits) {
+      for (const [key, value] of changes) {
+        if (value === null) index.delete(key);
+        else if (index instanceof Set) index.add(key);
+        else index.set(key, value);
+      }
+    }
+  }
+}
 
 export class Relations {
   #positions = new Map<string, Position>();
@@ -127,7 +176,7 @@ export class Relations {
   apply(preview: RelationResult) {
     if (this.#writing) throw new Error("Cannot reenter a Relations mutation");
     const plan = this.#plan(preview);
-    this.#previews!.delete(preview);
+    this.#previews?.delete(preview);
     return plan.publish();
   }
   preview(change: RelationEdit) { return this.#apply(change, false); }
@@ -154,8 +203,8 @@ export class Relations {
     const draft = new Map<string, Position>();
     const removed = new Set<string>();
     const seen = new Set<string>();
-    const demand = new Set<string>();
-    const waits = new Set<string>();
+    const demandRoots = new Set<string>();
+    const waitRoots = new Set<string>();
     const finished = new Set<string>();
     const get = (id: string) => draft.get(id) ?? this.#get(id);
     function target(id: string) {
@@ -178,37 +227,12 @@ export class Relations {
       return key;
     }
 
-    // null 表示删除；false（结束观察）和 undefined（手动暂停）都是有效值。
-    type Edge = boolean | Cause | Set<string> | undefined;
-    type Index = Map<string, Edge> | Set<string>;
-    const edges = new Map<Index, { size: number; changes: Map<string, Edge | null> }>();
-    function stage(index: Set<string>, key: string, value: true | null): number;
-    function stage<T extends Edge>(index: Map<string, T>, key: string, value: NoInfer<T> | null): number;
-    function stage(index: Index, key: string, value: Edge | null) {
-      let edit = edges.get(index);
-      if (!edit) edges.set(index, edit = { size: index.size, changes: new Map() });
-      const present = edit.changes.has(key) ? edit.changes.get(key) !== null : index.has(key);
-      if (value === null && present) edit.size--;
-      if (value !== null && !present) edit.size++;
-      edit.changes.set(key, value);
-      return edit.size;
-    }
-    function size(index: Index) {
-      return edges.get(index)?.size ?? index.size;
-    }
-    function read<T extends Edge>(index: Map<string, T>, key: string) {
-      const changes = edges.get(index)?.changes;
-      if (!changes?.has(key)) return index.get(key);
-      // stage 只允许写入该索引的值或删除标记。
-      return (changes.get(key) ?? undefined) as T | undefined;
-    }
-    // 原成员保序，新增成员按本次编辑的登记顺序追加。
-    function* members(index: Index) {
-      const changes = edges.get(index)?.changes;
-      if (!changes) return yield* index.keys();
-      for (const key of index.keys()) if (changes.get(key) !== null) yield key;
-      for (const [key, value] of changes) if (value !== null && !index.has(key)) yield key;
-    }
+    const members = new IndexEdits<true, Set<string>>();
+    const prerequisites = new IndexEdits<boolean>();
+    const demands = new IndexEdits<Set<string>>();
+    const restrictions = new IndexEdits<Set<string> | undefined>();
+    const releases = new IndexEdits<ConditionalHold>();
+    const indexes = [members, prerequisites, demands, restrictions, releases];
 
     for (const id of names(remove, "remove")) {
       this.#get(id);
@@ -223,7 +247,7 @@ export class Relations {
       draft.set(id, { onDemand: row.onDemand === undefined ? false : flag(row.onDemand, at + ".onDemand"),
         waiting: new Map(), successors: new Set(), needs: new Map(), needers: new Map(), holds: new Map(),
         releases: new Map(), needed: false, allowed: false });
-      demand.add(id);
+      demandRoots.add(id);
       return { id, row, at };
     });
     for (const { id, row, at } of additions) {
@@ -234,9 +258,9 @@ export class Relations {
           const source = target(key);
           if (position.waiting.has(key)) throw new RangeError(`Duplicate prerequisite: ${id} -> ${key}`);
           position.waiting.set(key, kind === "dependsOn");
-          stage(source.successors, id, true);
+          members.stage(source.successors, id, true);
           if (source.ok !== undefined) finished.add(key);
-          waits.add(id);
+          waitRoots.add(id);
         }
       }
     }
@@ -244,9 +268,9 @@ export class Relations {
     // 同一份来源集合供正反两端读取，只在本次预演内覆盖发生变化的端点对。
     function link(from: string, to: string, sources: Set<string> | null) {
       const index = get(from).needs;
-      stage(index, to, sources);
-      stage(get(to).needers, from, sources);
-      if (index.has(to) !== !!sources) demand.add(to);
+      demands.stage(index, to, sources);
+      demands.stage(get(to).needers, from, sources);
+      if (index.has(to) !== !!sources) demandRoots.add(to);
     }
     for (const [i, item] of items(needs, "needs").entries()) {
       const at = `needs[${i}]`;
@@ -263,21 +287,24 @@ export class Relations {
       const sources = owner.needs.get(to);
       if (!!sources?.has(source) !== drop) continue;
       if (sources) {
-        const remaining = stage(sources, source, drop ? null : true);
-        link(from, to, remaining ? sources : null);
+        const remaining = members.stage(sources, source, drop ? null : true);
+        // 只有删掉最后一份或重新补回第一份时，端点对的成员资格才改变。
+        if (!remaining) link(from, to, null);
+        else if (!drop && remaining === 1) link(from, to, sources);
       } else {
         // 新建的端点对尚未发布，可直接收集来源。
-        const added = read(owner.needs, to) ?? new Set<string>();
-        link(from, to, added.add(source));
+        const added = demands.get(owner.needs, to);
+        if (added) added.add(source);
+        else link(from, to, new Set([source]));
       }
     }
 
     // 限制增删都登记位置，提交时按各位置的净变化维护总数。
     function release(id: string, source: string) {
       const index = write(id).holds;
-      stage(index, source, null);
+      restrictions.stage(index, source, null);
       if (index.has(source)) result.released.push({ id, source });
-      demand.add(id);
+      demandRoots.add(id);
     }
     for (const [i, item] of items(holds, "holds").entries()) {
       const at = `holds[${i}]`;
@@ -288,7 +315,7 @@ export class Relations {
       if (row.remove !== undefined && flag(row.remove, at + ".remove")) {
         if (row.until !== undefined) throw new RangeError(at + ": remove by source only");
         // 只有手动提前解除才需要拆掉其余条件的反查。
-        for (const other of current.holds.get(source) ?? []) stage(get(other).releases, key, null);
+        for (const other of current.holds.get(source) ?? []) releases.stage(get(other).releases, key, null);
         if (current.holds.has(source)) release(id, source);
         continue;
       }
@@ -305,12 +332,14 @@ export class Relations {
         continue;
       }
       if (until && !until.size) continue;
-      stage(write(id).holds, source, until);
+      restrictions.stage(write(id).holds, source, until);
       if (until) {
-        for (const other of until) stage(get(other).releases, key, { id, source });
-        waits.add(id);
+        // 同组反查共享正向的剩余条件，结算一项只需删它自己的键。
+        const cause = { id, source, until };
+        for (const other of until) releases.stage(get(other).releases, key, cause);
+        waitRoots.add(id);
       }
-      demand.add(id);
+      demandRoots.add(id);
     }
 
     // 先固定所有直接结算。即使同时停止前置和后继，后继也不是派生阻断。
@@ -329,24 +358,26 @@ export class Relations {
 
     function disconnect(id: string) {
       const row = write(id);
-      for (const from of members(row.needers)) link(from, id, null);
-      for (const to of members(row.needs)) link(id, to, null);
-      for (const other of members(row.waiting)) {
-        stage(get(other).successors, id, null);
-        stage(row.waiting, other, null);
+      for (const from of demands.keys(row.needers)) link(from, id, null);
+      for (const to of demands.keys(row.needs)) link(id, to, null);
+      for (const other of prerequisites.keys(row.waiting)) {
+        members.stage(get(other).successors, id, null);
+        prerequisites.stage(row.waiting, other, null);
       }
-      for (const source of members(row.holds)) if (!read(row.holds, source)) release(id, source);
-      demand.add(id);
+      for (const source of restrictions.keys(row.holds)) {
+        if (!restrictions.get(row.holds, source)) release(id, source);
+      }
+      demandRoots.add(id);
     }
     for (const id of removed) disconnect(id);
     for (const id of finished) {
       disconnect(id);
       const row = get(id);
-      for (const next of members(row.successors)) {
+      for (const next of members.keys(row.successors)) {
         const child = get(next);
         const required = child.waiting.get(id);
-        stage(row.successors, next, null);
-        const remaining = stage(child.waiting, id, null);
+        members.stage(row.successors, next, null);
+        const remaining = prerequisites.stage(child.waiting, id, null);
         if (child.ok !== undefined) continue;
         if (required && !row.ok) {
           write(next).ok = false;
@@ -354,42 +385,42 @@ export class Relations {
           finished.add(next);
         } else if (!remaining) result.ready.push(next);
       }
-      for (const key of members(row.releases)) {
-        const { id: owner, source } = read(row.releases, key)!;
-        stage(row.releases, key, null);
-        const until = read(get(owner).holds, source)!;
-        if (!stage(until, id, null)) release(owner, source);
+      for (const key of releases.keys(row.releases)) {
+        const cause = releases.get(row.releases, key);
+        if (!cause) throw new Error(`Missing release condition: ${id} -> ${key}`);
+        releases.stage(row.releases, key, null);
+        if (!members.stage(cause.until, id, null)) release(cause.id, cause.source);
       }
     }
     for (const id of removed) {
       const row = get(id);
-      if (size(row.successors) || size(row.releases) || size(row.holds)) {
+      if (members.size(row.successors) || releases.size(row.releases) || restrictions.size(row.holds)) {
         throw new RangeError(`Relation object still referenced: ${id}`);
       }
     }
 
     // 两种环分开检查。需求按来源到工作的顺序求值，共享的下游只计算一次。
-    postorder("Relation", waits, function* (id) {
+    postorder("Relation", waitRoots, function* (id) {
       const row = get(id);
-      yield* members(row.waiting);
-      for (const source of members(row.holds)) {
-        const until = read(row.holds, source);
-        if (until) yield* members(until);
+      yield* prerequisites.keys(row.waiting);
+      for (const source of restrictions.keys(row.holds)) {
+        const until = restrictions.get(row.holds, source);
+        if (until) yield* members.keys(until);
       }
     });
-    const downstream = postorder("Relation", demand, key => members(get(key).needs));
+    const downstream = postorder("Relation", demandRoots, key => demands.keys(get(key).needs));
     for (const id of [...downstream].reverse()) {
       if (removed.has(id)) continue;
       const row = get(id);
       let needed = !row.onDemand && row.ok === undefined;
       let allowed = needed;
-      for (const from of members(row.needers)) {
+      for (const from of demands.keys(row.needers)) {
         const parent = get(from);
         needed ||= parent.needed;
         allowed ||= parent.allowed;
         if (allowed) break;
       }
-      allowed &&= !size(row.holds);
+      allowed &&= !restrictions.size(row.holds);
       if (!base.has(id) || row.needed !== needed || row.allowed !== allowed) {
         if (row.needed && !needed && row.ok === undefined) result.lost.push(id);
         const updated = write(id);
@@ -399,21 +430,15 @@ export class Relations {
       }
     }
 
-    if (draft.size || edges.size) result.revision = integer(this.#revision + 1, "revision");
+    if (draft.size || indexes.some(index => index.changed)) result.revision = integer(this.#revision + 1, "revision");
     const publish = () => {
       if (result.revision !== this.#revision) {
         for (const [id, row] of draft) {
-          this.#holds += size(row.holds) - row.holds.size;
+          this.#holds += restrictions.size(row.holds) - row.holds.size;
           if (removed.has(id)) base.delete(id);
           else base.set(id, row);
         }
-        for (const [index, { changes }] of edges) {
-          for (const [key, value] of changes) {
-            if (value === null) index.delete(key);
-            else if (index instanceof Set) index.add(key);
-            else index.set(key, value);
-          }
-        }
+        for (const index of indexes) index.publish();
         this.#revision = result.revision;
         this.#previews = undefined;
       }
