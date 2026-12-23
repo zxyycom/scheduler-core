@@ -102,6 +102,24 @@ test("改边后按最终暂停来源切换长短两路支持；独占路径翻�
   }
 });
 
+test("原需求方撤回后不能再放行工作；另一方恢复也不能越过工作自己的暂停", () => {
+  const graph = new Relations();
+  const a = { id: "A", source: "manual" }, w = { id: "W", source: "manual" };
+  const b = { from: "B", to: "W" };
+  graph.edit({
+    add: [{ id: "A" }, { id: "B" }, { id: "W", onDemand: true }],
+    needs: [{ from: "A", to: "W" }, b],
+  });
+  graph.edit({ holds: [a] });
+  assert(!graph.allowed("W", graph.preview({ holds: [{ id: "B", source: "manual" }] })));
+  const detach = graph.preview({ needs: [{ ...b, remove: true }] });
+  assert(graph.allowed("W") && !graph.allowed("W", detach));
+  graph.apply(detach);
+  assert.deepEqual(graph.edit({ holds: [{ ...a, remove: true }, w] }).changed, ["A"]);
+  assert.deepEqual(graph.edit({ holds: [a, { ...w, remove: true }] }).changed, ["A"]);
+  assert(graph.allowed("B") && graph.needed("W") && !graph.allowed("W"));
+});
+
 test("同次替换需求没有中间退出，预演、过期修订、未知引用和跨关系的互等都不改变原状态", () => {
   const graph = new Relations();
   const old = { from: "A", to: "W" };

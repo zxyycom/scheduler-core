@@ -47,6 +47,7 @@ type Position = {
   level: bigint;
   needed: boolean;
   allowed: boolean;
+  supporter?: string;
 };
 
 // 固定需求图上每个位置只入堆一次，取出前它自己的许可和层号不会变。
@@ -239,7 +240,8 @@ export class Relations {
     const draft = new Map<string, Position>();
     const removed = new Set<string>();
     const seen = new Set<string>();
-    const demandRoots = new Set<string>();
+    // 固定图传播时兼作入堆登记；true 表示本轮已有直接需求方恢复许可。
+    const demandRoots = new Map<string, boolean>();
     const waitRoots = new Set<string>();
     const finished = new Set<string>();
     const get = (id: string) => draft.get(id) ?? this.#get(id);
@@ -283,7 +285,7 @@ export class Relations {
       draft.set(id, { onDemand: row.onDemand === undefined ? false : flag(row.onDemand, at + ".onDemand"),
         waiting: new Map(), successors: new Set(), needs: new Map(), needers: new Map(), holds: new Map(),
         releases: new Map(), level: 0n, needed: false, allowed: false });
-      demandRoots.add(id);
+      demandRoots.set(id, false);
       return { id, row, at };
     });
     for (const { id, row, at } of additions) {
@@ -306,14 +308,16 @@ export class Relations {
     }
     // 同一份来源集合供正反两端读取，只在本次预演内覆盖发生变化的端点对。
     function link(from: string, to: string, sources: Set<string> | null) {
-      const owner = get(from);
+      const owner = get(from), work = get(to);
       demands.stage(owner.needs, to, sources);
-      demands.stage(get(to).needers, from, sources);
+      demands.stage(work.needers, from, sources);
+      if (!sources && work.supporter === from) write(to).supporter = undefined;
       if (owner.needs.has(to) !== !!sources) {
-        demandRoots.add(to);
+        demandRoots.set(to, false);
         if (sources) orderAfter(owner, to);
       }
     }
+    const emptied: { from: string; to: string; sources: Set<string> }[] = [];
     for (const [i, item] of items(needs, "needs").entries()) {
       const at = `needs[${i}]`;
       const row = record(item, at, ["from", "to", "source", "remove"]);
@@ -330,9 +334,7 @@ export class Relations {
       if (!!sources?.has(source) !== drop) continue;
       if (sources) {
         const remaining = members.stage(sources, source, drop ? null : true);
-        // 只有删掉最后一份或重新补回第一份时，端点对的成员资格才改变。
-        if (!remaining) link(from, to, null);
-        else if (!drop && remaining === 1) link(from, to, sources);
+        if (!remaining) emptied.push({ from, to, sources });
       } else {
         // 新建的端点对尚未发布，可直接收集来源。
         const added = demands.get(owner.needs, to);
@@ -340,13 +342,17 @@ export class Relations {
         else link(from, to, new Set([source]));
       }
     }
+    // 同次编辑可能先删完旧来源再补新来源，只有最终为空才拆边、重算下游。
+    for (const { from, to, sources } of emptied) {
+      if (!members.size(sources)) link(from, to, null);
+    }
 
     // 限制增删都登记位置，提交时按各位置的净变化维护总数。
     function release(id: string, source: string) {
       const index = write(id).holds;
       restrictions.stage(index, source, null);
       if (index.has(source)) result.released.push({ id, source });
-      demandRoots.add(id);
+      demandRoots.set(id, false);
     }
     for (const [i, item] of items(holds, "holds").entries()) {
       const at = `holds[${i}]`;
@@ -381,7 +387,7 @@ export class Relations {
         for (const other of until) releases.stage(get(other).releases, key, cause);
         waitRoots.add(id);
       }
-      demandRoots.add(id);
+      demandRoots.set(id, false);
     }
 
     // 先固定所有直接结算。即使同时停止前置和后继，后继也不是派生阻断。
@@ -409,7 +415,7 @@ export class Relations {
       for (const source of restrictions.keys(row.holds)) {
         if (!restrictions.get(row.holds, source)) release(id, source);
       }
-      demandRoots.add(id);
+      demandRoots.set(id, false);
     }
     for (const id of removed) disconnect(id);
     for (const id of finished) {
@@ -451,7 +457,7 @@ export class Relations {
       }
     });
     if (additions.length || removed.size || finished.size || demands.changed) {
-      const downstream = postorder("Relation", demandRoots, key => demands.keys(get(key).needs));
+      const downstream = postorder("Relation", demandRoots.keys(), key => demands.keys(get(key).needs));
       for (const id of [...downstream].reverse()) {
         if (removed.has(id)) continue;
         const row = get(id);
@@ -478,25 +484,35 @@ export class Relations {
       }
     } else if (demandRoots.size) {
       // 仅限制来源变化，不改变需求。按最终来源求许可，不预收集未变化位置的下游。
-      function permitted(row: Position) {
+      function permitted(id: string, row: Position) {
         if (!row.needed || restrictions.size(row.holds)) return false;
-        if (!row.onDemand) return true;
-        for (const from of row.needers.keys()) if (get(from).allowed) return true;
+        if (!row.onDemand || demandRoots.get(id)) return true;
+        // 拆边时已清掉提示，仍须读取本轮上游许可。首项命中时不为提示复制位置。
+        const { supporter } = row;
+        if (supporter && get(supporter).allowed) return true;
+        let first = true;
+        for (const from of row.needers.keys()) {
+          if (from !== supporter && get(from).allowed) {
+            if (!first) write(id).supporter = from;
+            return true;
+          }
+          first = false;
+        }
         return false;
       }
       // 共同下游出堆前，所有可能改变的上游都已定案。
       const pending = new PermissionQueue();
-      for (const id of demandRoots) pending.add(id, get(id));
+      for (const id of demandRoots.keys()) pending.add(id, get(id));
       for (let next = pending.take(); next; next = pending.take()) {
         const { id, row } = next;
-        const allowed = permitted(row);
+        const allowed = permitted(id, row);
         if (row.allowed === allowed) continue;
         write(id).allowed = allowed;
         result.changed.push(id);
         for (const to of row.needs.keys()) {
-          if (demandRoots.has(to)) continue;
-          demandRoots.add(to);
-          pending.add(to, get(to));
+          const supported = demandRoots.get(to);
+          if (supported === undefined) pending.add(to, get(to));
+          if (supported === undefined || (allowed && !supported)) demandRoots.set(to, allowed);
         }
       }
     }
