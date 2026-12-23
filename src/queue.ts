@@ -46,13 +46,16 @@ export class UsageQueue {
 
   get size() { return this.#active.size; }
   get used() { return this.#history.size > 0 || this.#retired.size > 0; }
-  get(requestId: string) {
-    const row = this.#history.get(requestId)?.request;
-    return row && waiting(row.status) ? this.#active.get(row.id)! : row ?? null;
+  #effective({ request }: Registration) {
+    return waiting(request.status) ? this.#active.get(request.id)! : request;
   }
-  all() { return Array.from(this.#history.keys(), id => this.get(id)!); }
+  get(requestId: string) {
+    const row = this.#history.get(requestId);
+    return row ? this.#effective(row) : null;
+  }
+  all() { return Array.from(this.#history.values(), row => this.#effective(row)); }
   pending(id: string) { return this.#active.get(id) ?? null; }
-  paused(requestId: string) { return this.#history.get(requestId)?.request.status === "paused"; }
+  requestPaused(requestId: string) { return this.#history.get(requestId)?.request.status === "paused"; }
   increasing(name: string): Iterable<string> { return this.#byQuota.get(name) ?? []; }
 
   // Holdings cannot change while waiting. With no holdings the whole

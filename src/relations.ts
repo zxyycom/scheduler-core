@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { flag, integer, items, name, names, record } from "./model.ts";
+import { flag, integer, items, name, names, postorder, record } from "./model.ts";
 
 export type RelationObject = {
   id: string; onDemand?: boolean; dependsOn?: readonly string[]; observes?: readonly string[];
@@ -45,28 +45,6 @@ type Position = {
   needed: boolean;
   allowed: boolean;
 };
-
-// 两种环分开检查。需求按来源到工作的顺序求值，共享的下游只计算一次。
-function topology(roots: Iterable<string>, edges: (id: string) => Iterable<string>) {
-  const visiting = new Set<string>();
-  const done = new Set<string>();
-  for (const root of roots) {
-    const stack = [{ id: root, exit: false }];
-    while (stack.length) {
-      const { id, exit } = stack.pop()!;
-      if (exit) {
-        visiting.delete(id);
-        done.add(id);
-      } else if (!done.has(id)) {
-        if (visiting.has(id)) throw new RangeError(`Relation cycle through ${id}`);
-        visiting.add(id);
-        stack.push({ id, exit: true });
-        for (const next of edges(id)) stack.push({ id: next, exit: false });
-      }
-    }
-  }
-  return [...done].reverse();
-}
 
 export class Relations {
   #positions = new Map<string, Position>();
@@ -180,6 +158,10 @@ export class Relations {
     const waits = new Set<string>();
     const finished = new Set<string>();
     const get = (id: string) => draft.get(id) ?? this.#get(id);
+    function target(id: string) {
+      if (removed.has(id)) throw new RangeError(`Removed relation object: ${id}`);
+      return get(id);
+    }
 
     // 只复制实际写入的端点。内层来源集合在增删成员时另行复制。
     function write(id: string) {
@@ -196,12 +178,6 @@ export class Relations {
       if (seen.has(key)) throw new RangeError(`Duplicate relation change: ${key}`);
       seen.add(key);
       return key;
-    }
-    function target(value: unknown, path: string) {
-      const id = name(value, path);
-      get(id);
-      if (removed.has(id)) throw new RangeError(`Removed relation object: ${id}`);
-      return id;
     }
 
     for (const id of names(remove, "remove")) {
@@ -225,7 +201,7 @@ export class Relations {
       for (const kind of ["dependsOn", "observes"]) {
         if (row[kind] === undefined) continue;
         for (const key of names(row[kind], at + "." + kind)) {
-          target(key, at + "." + kind);
+          target(key);
           if (position.waiting.has(key)) throw new RangeError(`Duplicate prerequisite: ${id} -> ${key}`);
           position.waiting.set(key, kind === "dependsOn");
           const source = write(key);
@@ -256,14 +232,15 @@ export class Relations {
     for (const [i, item] of items(needs, "needs").entries()) {
       const at = `needs[${i}]`;
       const row = record(item, at, ["from", "to", "source", "remove"]);
-      const from = target(row.from, at + ".from"), to = target(row.to, at + ".to");
+      const from = name(row.from, at + ".from"), to = name(row.to, at + ".to");
+      const owner = target(from), work = target(to);
       const source = row.source === undefined ? "" : name(row.source, at + ".source");
       const drop = row.remove !== undefined && flag(row.remove, at + ".remove");
       unique(JSON.stringify([from, to, source]));
-      if (!drop && (get(from).ok !== undefined || get(to).ok !== undefined)) {
+      if (!drop && (owner.ok !== undefined || work.ok !== undefined)) {
         throw new RangeError(`Settled demand endpoint: ${from} -> ${to}`);
       }
-      const index = get(from).needs;
+      const index = owner.needs;
       const pending = edges.get(index)?.get(to);
       const old = pending === undefined ? index.get(to) : pending;
       if (!!old?.has(source) !== drop) continue;
@@ -288,9 +265,9 @@ export class Relations {
     for (const [i, item] of items(holds, "holds").entries()) {
       const at = `holds[${i}]`;
       const row = record(item, at, ["id", "source", "until", "remove"]);
-      const id = target(row.id, at + ".id"), source = name(row.source, at + ".source");
+      const id = name(row.id, at + ".id"), source = name(row.source, at + ".source");
       const key = unique(JSON.stringify([id, source]));
-      const current = get(id);
+      const current = target(id);
       if (row.remove !== undefined && flag(row.remove, at + ".remove")) {
         if (row.until !== undefined) throw new RangeError(at + ": remove by source only");
         if (current.holds.has(source)) release(id, source);
@@ -299,9 +276,10 @@ export class Relations {
       if (current.ok !== undefined) throw new RangeError(`Settled hold target: ${id}`);
       let until: Set<string> | undefined;
       if (row.until !== undefined) {
-        const list = typeof row.until === "string" ? [row.until] : names(row.until, at + ".until");
-        if (!list.length || new Set(list).size !== list.length) throw new RangeError(at + ": expected distinct conditions");
-        until = new Set(list.filter(other => get(target(other, at + ".until")).ok === undefined));
+        const list = typeof row.until === "string" ? [name(row.until, at + ".until")] : names(row.until, at + ".until");
+        until = new Set(list);
+        if (!until.size || until.size !== list.length) throw new RangeError(at + ".until: expected distinct conditions");
+        for (const other of until) if (target(other).ok !== undefined) until.delete(other);
       }
       if (current.holds.has(source)) {
         if (!isDeepStrictEqual(current.holds.get(source), until)) throw new RangeError(`Conflicting hold: ${key}`);
@@ -320,9 +298,9 @@ export class Relations {
     for (const [i, item] of items(settle, "settle").entries()) {
       const at = `settle[${i}]`;
       const row = record(item, at, ["id", "ok"]);
-      const id = target(row.id, at + ".id"), ok = flag(row.ok, at + ".ok");
+      const id = name(row.id, at + ".id"), ok = flag(row.ok, at + ".ok");
       unique(JSON.stringify([id]));
-      const current = get(id).ok;
+      const current = target(id).ok;
       if (current !== undefined && current !== ok) throw new RangeError(`Conflicting settlement: ${id}`);
       if (current === undefined) {
         write(id).ok = ok;
@@ -371,12 +349,14 @@ export class Relations {
       }
     }
 
-    topology(waits, function* (id) {
+    // 两种环分开检查。需求按来源到工作的顺序求值，共享的下游只计算一次。
+    postorder("Relation", waits, function* (id) {
       const row = get(id);
       yield* row.waiting.keys();
       for (const until of row.holds.values()) if (until) yield* until;
     });
-    for (const id of topology(demand, key => members(get(key).needs))) {
+    const downstream = postorder("Relation", demand, key => members(get(key).needs));
+    for (const id of [...downstream].reverse()) {
       if (removed.has(id)) continue;
       const row = get(id);
       let needed = !row.onDemand && row.ok === undefined;
@@ -419,7 +399,7 @@ export class Relations {
     if (commit) return publish();
     const preview = structuredClone(result);
     this.#previews ??= new WeakMap();
-    this.#previews.set(preview, { publish, allowed: id => get(target(id, "id")).allowed });
+    this.#previews.set(preview, { publish, allowed: id => target(id).allowed });
     return preview;
   }
 }

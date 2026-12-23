@@ -230,20 +230,19 @@ export function sameUses(a: Uses, b: Uses): boolean {
 }
 
 function applyEdges(base: Definition, key: Edge, { add, remove }: EdgeDiff) {
-  let edges = base[key];
-  if (remove) {
-    const counts = new Map<string, number>();
-    for (const id of remove) counts.set(id, (counts.get(id) ?? 0) + 1);
-    edges = edges.filter(id => {
-      const count = counts.get(id);
-      if (!count) return true;
-      if (count === 1) counts.delete(id);
-      else counts.set(id, count - 1);
-      return false;
-    });
-    if (counts.size) throw new Error(`${base.id}.${key}: missing reference to ${counts.keys().next().value}`);
-  }
-  return Object.freeze(add ? edges.concat(add) : edges);
+  if (!remove) return add ? Object.freeze(base[key].concat(add)) : base[key];
+  const counts = new Map<string, number>();
+  for (const id of remove) counts.set(id, (counts.get(id) ?? 0) + 1);
+  const edges = base[key].filter(id => {
+    const count = counts.get(id);
+    if (!count) return true;
+    if (count === 1) counts.delete(id);
+    else counts.set(id, count - 1);
+    return false;
+  });
+  if (counts.size) throw new Error(`${base.id}.${key}: missing reference to ${counts.keys().next().value}`);
+  if (add) for (const id of add) edges.push(id);
+  return Object.freeze(edges);
 }
 
 export function changedFields(task: TaskPatch, base: Definition) {
@@ -332,6 +331,34 @@ export function statusOf(value: unknown, path: string): Status {
   }
 }
 
+// A missing adjacency list excludes a vertex outside the changed subgraph.
+export function postorder(
+  graph: "Task" | "Relation", roots: Iterable<string>, edges: (id: string) => Iterable<string> | undefined,
+) {
+  const done = new Set<string>();
+  const visiting = new Set<string>();
+  for (const root of roots) {
+    if (done.has(root)) continue;
+    const stack = [{ id: root, exit: false }];
+    while (stack.length) {
+      const { id, exit } = stack.pop()!;
+      if (exit) {
+        visiting.delete(id);
+        done.add(id);
+        continue;
+      }
+      if (done.has(id)) continue;
+      if (visiting.has(id)) throw new RangeError(`${graph} cycle through ${id}`);
+      const targets = edges(id);
+      if (!targets) continue;
+      visiting.add(id);
+      stack.push({ id, exit: true });
+      for (const target of targets) stack.push({ id: target, exit: false });
+    }
+  }
+  return done;
+}
+
 // Validate the changed paths against the final graph, including both edge kinds.
 // For pure appends no old task can point back into the new group.
 export function validateEdges(
@@ -371,28 +398,12 @@ export function validateEdges(
       }
     }
   }
-  const done = new Set<string>();
-  const visiting = new Set<string>();
-  for (const root of roots) {
-    const stack = [{ id: root, exit: false }];
-    while (stack.length) {
-      const { id, exit } = stack.pop()!;
-      if (exit) {
-        visiting.delete(id);
-        done.add(id);
-        continue;
-      }
-      if (done.has(id) || (!editedEdges && !changes.has(id))) continue;
-      if (visiting.has(id)) throw new RangeError(`Task cycle through ${id}`);
-      visiting.add(id);
-      stack.push({ id, exit: true });
-      const task = changes.get(id) ?? current.get(id)!.task;
-      for (const target of [...task.dependsOn, ...task.observes]) {
-        stack.push({ id: target, exit: false });
-      }
-    }
-  }
-  return done;
+  return postorder("Task", roots, id => {
+    if (!editedEdges && !changes.has(id)) return;
+    const { dependsOn, observes } = changes.get(id) ?? current.get(id)!.task;
+    if (!observes.length) return dependsOn;
+    return dependsOn.length ? dependsOn.concat(observes) : observes;
+  });
 }
 
 // Ordering is local to a branch. Only the complete token identifies an execution.

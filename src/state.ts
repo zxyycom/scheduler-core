@@ -1015,7 +1015,7 @@ export class State {
     const current = this.#queue.get(requestId);
     const status = kind === "usagePaused" ? "paused" : kind === "usageResumed" ? "pending" : "cancelled";
     if (!current || !waiting(current.status) ||
-        (status !== "cancelled" && this.#queue.paused(requestId) === (status === "paused"))) {
+        (status !== "cancelled" && this.#queue.requestPaused(requestId) === (status === "paused"))) {
       return { change: null, result: current };
     }
     return {
@@ -1115,9 +1115,10 @@ export class State {
       if (pending && pending.requestId !== granting) throw new Error(`Cancel the pending usage request on ${id} first`);
       this.#checkQuotas(row, path);
       update.push(Object.freeze(row));
+      const suspended = this.#suspended.has(id);
       for (const [key, n] of Object.entries(before)) net.set(key, (net.get(key) ?? 0n) - BigInt(n));
       for (const [key, n] of Object.entries(uses)) {
-        if (this.#suspended.has(id) && (!Object.hasOwn(before, key) || n > before[key]!)) paused = true;
+        if (suspended && (!Object.hasOwn(before, key) || n > before[key]!)) paused = true;
         net.set(key, (net.get(key) ?? 0n) + BigInt(n));
       }
     }
