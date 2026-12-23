@@ -529,6 +529,55 @@ const order = (state: State) => state.admissionQueue().entries.map(row => row.id
   assert.throws(() => cleaned.queueUsage(cleaned.ticket(b.id, b.run)!, {}, "closing"), /Duplicate/);
 }
 
+// Zero occupancy is not enough. Only a's terminal declaration mentions shared;
+// only usage history mentions local, including a cancelled request from b.
+{
+  const s = new State({ limits: { local: 1, shared: 2, unused: 0 } });
+  const a = start(s, "a", { shared: 1 });
+  const b = start(s, "b");
+  s.recordCancellation(a, { local: 1 }, "early");
+  s.queueUsage(b, { local: 1 }, "wait");
+  s.settle(a);
+  const target = { ids: ["a"], limits: ["unused", "local"] };
+  assert.throws(() => s.cleanup(target), /usage history/);
+  s.cancelUsage("wait");
+  s.settle(b);
+  const base = s.snapshot();
+  const invalid = deltaFor(base.revision, base.identity, { kind: "retired", ...target }, false);
+  assert.throws(() => State.restore(base, [invalid]), /usage history/);
+  assert.throws(() => s.cleanup(target), /usage history/);
+  assert.throws(() => s.cleanup({ ids: ["b"], limits: ["shared"] }), /task a/);
+  assert.throws(() => s.cleanup({ ids: ["b"], limits: ["unused", "unused"] }), /duplicate quota/);
+  assert.throws(() => s.cleanup({ ids: ["b"], limits: ["missing"] }), /unknown quota/);
+  assert.deepEqual(s.snapshot(), base);
+
+  const first = s.cleanup(["b"]);
+  assert.deepEqual(first.delta?.change, { kind: "retired", ids: ["b"] });
+  const before = s.snapshot();
+  const preview = s.cleanup(target, { preview: true });
+  assert(preview);
+  assert.deepEqual(preview.change, { kind: "retired", ...target });
+  assert.deepEqual(s.snapshot(), before);
+  const last = s.apply(preview);
+  assert.deepEqual(last.result, ["a"]);
+  assert.deepEqual(s.usage().quotas, { shared: { limit: 2, used: 0 } });
+  const again = s.setLimit("local", 3);
+  const copy = State.restore(base, JSON.parse(JSON.stringify([first.delta, last.delta, again.delta])));
+  assert.deepEqual(copy.snapshot(), s.snapshot());
+  assert.equal(copy.usage().quotas.local.limit, 3);
+  assert.throws(() => copy.add({ id: "a" }), /Duplicate/);
+  const next = start(copy, "next", { shared: 1 });
+  assert.throws(() => copy.queueUsage(next, {}, "early"), /Duplicate/);
+  assert.deepEqual(copy.cleanup({ ids: [], limits: ["local"] }).result, []);
+  assert.throws(() => copy.setUsage(next, { local: 1 }), /Unknown quota/);
+
+  // A no-increase grant still references its full target after a later release.
+  copy.queueUsage(next, { shared: 1 }, "same");
+  assert.equal(copy.admit().delta?.change.kind, "granted");
+  assert(copy.setUsage(next, {}).result.ok);
+  assert.throws(() => copy.cleanup({ ids: [], limits: ["shared"] }), /usage history/);
+}
+
 // A release and a cancellation can arrive before the next selection.
 // Only affordable amounts wake, but position still decides who wins.
 {

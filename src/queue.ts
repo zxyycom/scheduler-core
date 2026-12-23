@@ -33,6 +33,8 @@ export class UsageQueue {
   #pools: ReadonlyMap<string, { limit: number }>;
   #suspended: ReadonlySet<string>;
   #history = new Map<string, Registration>();
+  // Unlike #byQuota, receipts reference the entire target even after cancellation or grant.
+  #historyRefs = new Map<string, number>();
   #lastGrant = new Map<string, string>();
   #byTask = new Map<string, Set<string>>();
   #retired = new Set<string>();
@@ -260,6 +262,7 @@ export class UsageQueue {
     const { request } = row;
     const { id, requestId, status } = request;
     this.#history.set(requestId, row);
+    for (const key of Object.keys(request.uses)) this.#historyRefs.set(key, (this.#historyRefs.get(key) ?? 0) + 1);
     if (status === "granted") this.#lastGrant.set(id, requestId);
     let group = this.#byTask.get(id);
     if (!group) this.#byTask.set(id, group = new Set());
@@ -324,8 +327,31 @@ export class UsageQueue {
     }
   }
 
+  #subtractRequest(refs: Map<string, number>, requestId: string) {
+    for (const key of Object.keys(this.#history.get(requestId)!.request.uses)) {
+      const count = refs.get(key);
+      if (count === 1) refs.delete(key);
+      else if (count) refs.set(key, count - 1);
+    }
+  }
+
+  checkLimitRemoval(limits: readonly string[], removed: ReadonlySet<string>) {
+    // Check the proposed remainder without copying or scanning unrelated history.
+    const remaining = new Map<string, number>();
+    for (const key of limits) {
+      const count = this.#historyRefs.get(key);
+      if (count) remaining.set(key, count);
+    }
+    for (const id of removed) {
+      if (!remaining.size) return;
+      for (const requestId of this.#byTask.get(id) ?? []) this.#subtractRequest(remaining, requestId);
+    }
+    if (remaining.size) throw new Error(`Quota ${remaining.keys().next().value} still referenced by usage history`);
+  }
+
   drop(id: string) {
     for (const requestId of this.#byTask.get(id) ?? []) {
+      this.#subtractRequest(this.#historyRefs, requestId);
       this.#history.delete(requestId);
       this.#retired.add(requestId);
     }

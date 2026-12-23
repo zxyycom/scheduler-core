@@ -550,21 +550,43 @@ export class State {
     return ids;
   }
 
-  cleanup<P extends Mode = undefined>(ids: readonly string[], mode?: P) {
-    return this.#mutate(mode, () => this.#cleanup(names(ids, "cleanup")));
+  cleanup<P extends Mode = undefined>(
+    input: readonly string[] | { ids: readonly string[]; limits: readonly string[] }, mode?: P,
+  ) {
+    return this.#mutate(mode, () => {
+      if (Array.isArray(input)) return this.#cleanup(names(input, "cleanup"));
+      const raw = record(input, "cleanup", ["ids", "limits"], true);
+      return this.#cleanup(names(raw.ids, "cleanup.ids"), names(raw.limits, "cleanup.limits"));
+    });
   }
 
-  #cleanup(ids: readonly string[]): Plan<string[]> {
-    if (!ids.length) return { change: null, result: [] };
+  #cleanup(ids: readonly string[], limits: readonly string[] = []): Plan<string[]> {
+    if (!ids.length && !limits.length) return { change: null, result: [] };
     const removed = this.#targets(ids, "cleanup", false);
     for (const id of removed) {
       const { status } = this.#entry(id);
       if (waiting(status) || status === "running") throw new Error(`Task ${id} is not terminal`);
     }
     this.#checkReferences(removed);
+    if (limits.length) {
+      const seen = new Set<string>();
+      for (const key of limits) {
+        if (seen.has(key)) throw new Error(`cleanup.limits: duplicate quota ${key}`);
+        seen.add(key);
+        if (!this.#pools.has(key)) throw new RangeError(`cleanup.limits: unknown quota ${key}`);
+        for (const id of this.#reverse.get("uses")!.get(key)?.keys() ?? []) {
+          if (!removed.has(id)) throw new Error(`Quota ${key} still referenced by task ${id}`);
+        }
+      }
+      this.#queue.checkLimitRemoval(limits, removed);
+    }
     return {
-      change: { kind: "retired", ids: Object.freeze(ids) },
-      publish: () => { this.#drop(removed); return [...removed]; },
+      change: { kind: "retired", ids: Object.freeze(ids), ...(limits.length ? { limits: Object.freeze(limits) } : {}) },
+      publish: () => {
+        this.#drop(removed);
+        for (const key of limits) this.#pools.delete(key);
+        return [...removed];
+      },
     };
   }
 
@@ -1371,7 +1393,7 @@ export class State {
         return plan;
       }
       case "graph": return this.#edit(change);
-      case "retired": return this.#cleanup(change.ids);
+      case "retired": return this.#cleanup(change.ids, change.limits);
       case "paused": case "pending": return this.#pause(change.ids, change.kind);
       case "stopped": return this.#stop(change.ids);
       case "initialExceeded": return this.#expireInitial();

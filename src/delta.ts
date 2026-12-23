@@ -16,7 +16,8 @@ export type Change = Readonly<
   | Configuration
   | { kind: "graph"; add: readonly Definition[]; update: readonly Readonly<TaskPatch>[];
       remove: readonly string[]; blocked: readonly string[]; move: readonly QueueMove[]; control?: Required<WorkControl> }
-  | { kind: "retired" | "paused" | "pending"; ids: readonly string[] }
+  | { kind: "retired"; ids: readonly string[]; limits?: readonly string[] }
+  | { kind: "paused" | "pending"; ids: readonly string[] }
   | { kind: "stopped" | "initialExceeded"; ids: readonly string[]; blocked: readonly string[] }
   | { kind: "running"; id: string; run: string; policy?: true; deferred?: readonly string[] }
   | { kind: "usage"; update: readonly UsageUpdate[] }
@@ -100,7 +101,13 @@ function readChange(value: unknown, path: string): Change {
         move: readMoves(raw.move, `${path}.move`),
         ...("control" in raw && { control: readControl(raw.control, `${path}.control`) }),
       };
-    case "retired": case "paused": case "pending":
+    case "retired":
+      fields("ids", ...("limits" in raw ? ["limits"] : []));
+      return {
+        kind, ids: names(raw.ids, `${path}.ids`),
+        ...("limits" in raw && { limits: names(raw.limits, `${path}.limits`) }),
+      };
+    case "paused": case "pending":
       fields("ids");
       return { kind, ids: names(raw.ids, `${path}.ids`) };
     case "stopped": case "initialExceeded":
