@@ -1,8 +1,8 @@
 import {
-  changedFields, definition, flag, integer, items, name, names, options, readEdit, readPlacement, readSnapshot, readUses, record,
+  changedFields, definition, edgeDiff, flag, integer, items, name, names, options, readEdit, readPlacement, readSnapshot, readUses, record,
   relations, sameUses, statusOf, unsuccessful, validateEdges, waiting,
   type Definition, type Edit, type Entry, type InitialCapacity, type Query, type QueuedUsage, type QuotaReason, type Reason, type Relation,
-  type Placement, type QueueEntry, type QueueRef, type Snapshot, type SnapshotData, type StateOptions, type Status, type Task, type Uses,
+  type Placement, type QueueEntry, type QueueRef, type Snapshot, type SnapshotData, type StateOptions, type Status, type Task, type TaskPatch, type Uses,
 } from "./model.ts";
 import {
   checkpoint, checksum, deltaFor, readDelta,
@@ -13,8 +13,8 @@ import { UsageQueue } from "./queue.ts";
 import { checkOrder, relocate, topological } from "./order.ts";
 
 export type {
-  Edit, Entry, InitialCapacity, Placement, Query, QueueEntry, QueueMove, QueueRef,
-  QueuedUsage, Reason, Snapshot, StateOptions, Status, Task, Uses,
+  EdgeDiff, Edit, Entry, InitialCapacity, Placement, Query, QueueEntry, QueueMove, QueueRef,
+  QueuedUsage, Reason, Snapshot, StateOptions, Status, Task, TaskPatch, Uses,
 } from "./model.ts";
 export type { Change, Commit, Delta, Mutation, Preview } from "./delta.ts";
 export type { UsageStall } from "./queue.ts";
@@ -243,9 +243,25 @@ export class State {
     entry.status = status;
   }
 
-  #index(id: string, old?: Definition, next?: Definition) {
+  #index(id: string, old?: Definition, next?: Definition, patch?: TaskPatch) {
     for (const [kind, index] of this.#reverse) {
       if (old?.[kind] === next?.[kind]) continue;
+      const field = kind === "dependsOn" || kind === "observes" ? patch?.[kind] : undefined;
+      if (edgeDiff(field)) {
+        for (const target of field.remove ?? []) {
+          const bucket = index.get(target)!;
+          const count = bucket.get(id)!;
+          if (count === 1) bucket.delete(id);
+          else bucket.set(id, count - 1);
+          if (!bucket.size) index.delete(target);
+        }
+        for (const target of field.add ?? []) {
+          let bucket = index.get(target);
+          if (!bucket) index.set(target, bucket = new Map());
+          bucket.set(id, (bucket.get(id) ?? 0) + 1);
+        }
+        continue;
+      }
       const before = weights(old, kind);
       const after = weights(next, kind);
       for (const target of before.keys()) {
@@ -347,7 +363,7 @@ export class State {
         const at = this.#ready.position(id);
         return at === undefined ? changes.has(id) : at > position;
       };
-      if (!patch.dependsOn?.some(later) && !patch.observes?.some(later)) continue;
+      if (![patch.dependsOn, patch.observes].some(field => (edgeDiff(field) ? field.add : field)?.some(later))) continue;
       const order = topological(current().concat(added), start);
       return () => this.#ready.reorder(order);
     }
@@ -359,7 +375,7 @@ export class State {
   #edit({ add, update, remove, move }: Graph): Plan<{ changed: string[]; removed: string[]; blocked: string[] }> {
     const removed = this.#targets(remove, "edit.remove", true);
     const changes = new Map<string, Definition>();
-    const patches: Readonly<Task>[] = [];
+    const patches = new Map<string, Readonly<TaskPatch>>();
     for (const task of add) {
       if (changes.has(task.id) || this.#tasks.has(task.id) || this.#retired.has(task.id)) {
         throw new Error(`Duplicate task ${task.id}`);
@@ -375,8 +391,8 @@ export class State {
       changed.add(id);
       const fields = changedFields(patch, entry.task);
       if (!fields) continue;
-      patches.push(fields);
-      changes.set(id, definition(fields, entry.task));
+      patches.set(id, fields.patch);
+      changes.set(id, fields.task);
     }
     const overCapacity = new Set<string>();
     for (const task of changes.values()) {
@@ -389,7 +405,7 @@ export class State {
       overCapacity.add(task.id);
     }
     this.#checkReferences(removed, changes);
-    validateEdges(changes, this.#tasks, removed);
+    validateEdges(changes, this.#tasks, removed, patches);
 
     const refresh = new Set<string>();
     const replaced = new Set<string>();
@@ -421,7 +437,7 @@ export class State {
     }
     const blocked = seeds.size ? this.#blocked([], seeds, { removed, replaced, incoming, orders }) : [];
     const change: GraphChange = {
-      kind: "graph", add: Object.freeze(add), update: Object.freeze(patches),
+      kind: "graph", add: Object.freeze(add), update: Object.freeze([...patches.values()]),
       remove: Object.freeze(remove), blocked: Object.freeze(blocked), move: Object.freeze(move),
     };
     const publishOrder = this.#planOrder(change, changes, removed);
@@ -436,7 +452,7 @@ export class State {
           const previous = this.#tasks.get(id);
           if (overCapacity.has(id)) this.#overCapacity.add(id);
           else if (task.uses !== previous?.task.uses) this.#overCapacity.delete(id);
-          this.#index(id, previous?.task, task);
+          this.#index(id, previous?.task, task, patches.get(id));
           if (previous) {
             previous.task = task;
             if (!refresh.has(id)) this.#ready.retarget(previous);

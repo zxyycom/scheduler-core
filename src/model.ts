@@ -14,6 +14,10 @@ export type Task = {
   uses?: Uses;
 };
 
+type Edge = "dependsOn" | "observes";
+export type EdgeDiff = Readonly<{ add?: readonly string[]; remove?: readonly string[] }>;
+export type TaskPatch = Omit<Task, Edge> & Partial<Record<Edge, readonly string[] | EdgeDiff>>;
+
 export type QueueRef = Readonly<
   | { kind: "start"; id: string }
   | { kind: "usage"; id: string; run: string; requestId: string }
@@ -26,7 +30,7 @@ export type Edit = {
   revision?: number;
   move?: readonly QueueMove[];
   add?: readonly Task[];
-  update?: readonly Task[];
+  update?: readonly TaskPatch[];
   remove?: readonly string[];
 };
 
@@ -170,8 +174,28 @@ const defaults = {
   uses: Object.freeze({}),
 };
 
+export function edgeDiff(field: TaskPatch[Edge]): field is EdgeDiff {
+  return field !== undefined && !Array.isArray(field);
+}
+
+function readDiff(input: unknown, path: string): EdgeDiff {
+  const row = record(input, path, ["add", "remove"]);
+  const add = "add" in row ? names(row.add, path + ".add") : [];
+  const remove = "remove" in row ? names(row.remove, path + ".remove") : [];
+  if (add.length && remove.length) {
+    const added = new Set(add);
+    for (const id of remove) if (added.has(id)) throw new Error(`${path}: conflicting changes for ${id}`);
+  }
+  return Object.freeze({
+    ...(add.length && { add: Object.freeze(add) }),
+    ...(remove.length && { remove: Object.freeze(remove) }),
+  });
+}
+
 // Only supplied fields cross the input boundary. Omitted patch fields reuse frozen values.
-export function readTask(input: unknown, path: string, mode: "add" | "update" | "snapshot"): Task {
+export function readTask(input: unknown, path: string, mode: "add" | "snapshot"): Task;
+export function readTask(input: unknown, path: string, mode: "update"): TaskPatch;
+export function readTask(input: unknown, path: string, mode: "add" | "update" | "snapshot"): TaskPatch {
   const raw = record(input, path, taskFields, mode === "snapshot");
   if (mode === "update") {
     for (const key of Object.keys(raw)) {
@@ -180,9 +204,12 @@ export function readTask(input: unknown, path: string, mode: "add" | "update" | 
       }
     }
   }
-  const task: Task = { id: name(raw.id, `${path}.id`) };
+  const task: TaskPatch = { id: name(raw.id, `${path}.id`) };
   for (const key of lists) {
-    if (raw[key] !== undefined) task[key] = Object.freeze(names(raw[key], `${path}.${key}`));
+    if (raw[key] === undefined) continue;
+    if (mode === "update" && (key === "dependsOn" || key === "observes") && !Array.isArray(raw[key])) {
+      task[key] = readDiff(raw[key], `${path}.${key}`);
+    } else task[key] = Object.freeze(names(raw[key], `${path}.${key}`));
   }
   if (raw.uses !== undefined) task.uses = readUses(raw.uses, `${path}.uses`);
   return task;
@@ -198,16 +225,39 @@ export function sameUses(a: Uses, b: Uses): boolean {
   return keys.length === Object.keys(b).length && keys.every(key => Object.hasOwn(b, key) && a[key] === b[key]);
 }
 
-export function changedFields(task: Task, base: Definition): Readonly<Task> | null {
-  const patch: Task = { id: task.id };
+function applyEdges(base: Definition, key: Edge, { add, remove }: EdgeDiff) {
+  let edges = base[key];
+  if (remove) {
+    const counts = new Map<string, number>();
+    for (const id of remove) counts.set(id, (counts.get(id) ?? 0) + 1);
+    edges = edges.filter(id => {
+      const count = counts.get(id);
+      if (!count) return true;
+      if (count === 1) counts.delete(id);
+      else counts.set(id, count - 1);
+      return false;
+    });
+    if (counts.size) throw new Error(`${base.id}.${key}: missing reference to ${counts.keys().next().value}`);
+  }
+  return Object.freeze(add ? edges.concat(add) : edges);
+}
+
+export function changedFields(task: TaskPatch, base: Definition) {
+  const patch: TaskPatch = { id: task.id };
+  const fields: Task = { id: task.id };
   for (const key of lists) {
     const list = task[key];
-    if (list && (list.length !== base[key].length || list.some((v, i) => v !== base[key][i]))) {
-      patch[key] = list;
+    if (edgeDiff(list)) {
+      if ((key === "dependsOn" || key === "observes") && (list.add || list.remove)) {
+        patch[key] = list;
+        fields[key] = applyEdges(base, key, list);
+      }
+    } else if (list && (list.length !== base[key].length || list.some((v, i) => v !== base[key][i]))) {
+      fields[key] = patch[key] = list;
     }
   }
-  if (task.uses && !sameUses(task.uses, base.uses)) patch.uses = task.uses;
-  return Object.keys(patch).length === 1 ? null : Object.freeze(patch);
+  if (task.uses && !sameUses(task.uses, base.uses)) fields.uses = patch.uses = task.uses;
+  return Object.keys(patch).length === 1 ? null : { patch: Object.freeze(patch), task: definition(fields, base) };
 }
 
 function readRef(input: unknown, path: string): QueueRef {
@@ -275,6 +325,7 @@ export function validateEdges(
   changes: Map<string, Definition>,
   current: Map<string, Entry>,
   removed: Set<string>,
+  patches?: ReadonlyMap<string, TaskPatch>,
 ) {
   const roots = new Set<string>();
   let editedEdges = false;
@@ -282,6 +333,18 @@ export function validateEdges(
     const previous = current.get(id)?.task;
     // An unchanged edge can still become dangling if its target is removed in this edit.
     if (!removed.size && previous?.dependsOn === task.dependsOn && previous.observes === task.observes) continue;
+    // Any new cycle must pass through a newly added target. A common
+    // prerequisite only needs one traversal, not one per edited row.
+    const patch = patches?.get(id);
+    if (!removed.size && patch && (!patch.dependsOn || edgeDiff(patch.dependsOn)) &&
+        (!patch.observes || edgeDiff(patch.observes))) {
+      for (const field of [patch.dependsOn, patch.observes]) for (const target of field?.add ?? []) {
+        if (!changes.has(target) && !current.has(target)) throw new RangeError(`${id} references missing task ${target}`);
+        roots.add(target);
+        editedEdges = true;
+      }
+      continue;
+    }
     // Restore also needs isolated vertices in postorder to check their status.
     if (!previous) roots.add(id);
     const before = new Set(previous && [...previous.dependsOn, ...previous.observes]);

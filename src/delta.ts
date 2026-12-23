@@ -1,7 +1,7 @@
 import { hash } from "node:crypto";
 import {
   definition, flag, integer, items, name, names, readMoves, readPlacement, readRun, readTask, readUsageTarget, record,
-  type Definition, type Placement, type QueueMove, type Snapshot, type SnapshotData, type Task, type Uses,
+  type Definition, type Placement, type QueueMove, type Snapshot, type SnapshotData, type TaskPatch, type Uses,
 } from "./model.ts";
 
 export type Configuration =
@@ -14,7 +14,7 @@ export type UsageControl = "usagePaused" | "usageResumed" | "cancelled";
 
 export type Change = Readonly<
   | Configuration
-  | { kind: "graph"; add: readonly Definition[]; update: readonly Readonly<Task>[];
+  | { kind: "graph"; add: readonly Definition[]; update: readonly Readonly<TaskPatch>[];
       remove: readonly string[]; blocked: readonly string[]; move: readonly QueueMove[] }
   | { kind: "retired" | "paused" | "pending"; ids: readonly string[] }
   | { kind: "stopped" | "initialExceeded"; ids: readonly string[]; blocked: readonly string[] }
