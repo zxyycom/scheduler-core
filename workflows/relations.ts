@@ -1,0 +1,120 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Relations } from "../src/relations.ts";
+import { State } from "../src/state.ts";
+
+test("位置等待不改变队序；确认 main 后即解除，不等它的观察者也不清手动暂停", () => {
+  const graph = new Relations();
+  graph.edit({ add: [{ id: "old" }, { id: "main" }, { id: "report", observes: ["main"] }] });
+  const state = new State({ conditions: { gate: false } });
+  state.edit({ add: [{ id: "old" }, { id: "main", requires: ["gate"] }] });
+  const waiting = { id: "old", source: "insert", until: "main" };
+  const manual = { id: "old", source: "manual" };
+  const planned = graph.preview({ holds: [waiting] });
+  assert.equal(graph.allowed("old"), true);
+  assert.equal(graph.allowed("old", planned), false);
+  const { changed } = graph.apply(planned);
+  assert.throws(() => graph.apply(planned), /preview/);
+  state.control({ pause: changed });
+  assert.deepEqual(state.admissionQueue().entries.map(row => row.id), ["old", "main"]);
+  assert.equal(state.select().result, null);
+  const before = graph.revision;
+  assert.deepEqual(graph.edit({ holds: [manual] }).changed, []);
+  assert.equal(graph.revision, before + 1);
+  assert.equal(graph.edit({ holds: [manual] }).revision, before + 1);
+
+  const restored = Relations.restore(JSON.parse(JSON.stringify(graph.snapshot())));
+  assert.equal(restored.waiting("old"), false);
+  assert.equal(restored.waiting("report"), true);
+  assert.equal(restored.allowed("old"), false);
+  const result = restored.edit({ settle: [{ id: "main", ok: false }] });
+  assert.deepEqual(result.ready, ["report"]);
+  assert.deepEqual(result.released, [{ id: "old", source: "insert" }]);
+  assert.equal(restored.held("old", "manual"), true);
+  assert.equal(restored.allowed("old"), false);
+  state.control({ resume: restored.edit({ holds: [{ ...manual, remove: true }] }).changed });
+  assert.equal(state.select().result?.id, "old");
+  assert.equal(restored.settled("report"), undefined);
+  assert.equal(restored.hasHolds, false);
+});
+
+test("暂停不撤需求，晚到的调用与共享者沿完整路径传播；最后一条需求消失才报告", () => {
+  const graph = new Relations();
+  graph.edit({
+    add: [{ id: "A" }, { id: "B" }, { id: "W", onDemand: true }, { id: "X", onDemand: true }],
+    needs: [{ from: "A", to: "W" }, { from: "A", to: "X" }],
+    holds: [{ id: "A", source: "manual" }],
+  });
+  const first = { from: "W", to: "Y", source: "1" };
+  const second = { ...first, source: "2" };
+  graph.edit({ add: [{ id: "Y", onDemand: true }], needs: [first, second] });
+  assert.equal(graph.needed("Y"), true);
+  assert.equal(graph.allowed("Y"), false);
+  const join = { from: "B", to: "W" };
+  assert.deepEqual(graph.edit({ needs: [join] }).changed, ["W", "Y"]);
+  assert.equal(graph.allowed("X"), false);
+  assert.deepEqual(graph.needers("W"), ["A", "B"]);
+  graph.edit({ needs: [{ ...first, remove: true }] });
+  assert.equal(graph.allowed("Y"), true);
+  const restored = Relations.restore(graph.snapshot());
+  assert.deepEqual(restored.needs("W"), ["Y"]);
+  assert.deepEqual(restored.edit({ settle: [{ id: "B", ok: false }] }).lost, []);
+  assert.equal(restored.needed("Y"), true);
+  assert.equal(restored.allowed("Y"), false);
+  assert.deepEqual(restored.edit({ settle: [{ id: "A", ok: true }] }).lost.sort(), ["W", "X", "Y"]);
+  assert.equal(restored.settled("W"), undefined);
+});
+
+test("同次替换需求没有中间退出，预演、过期修订、未知引用和跨关系的互等都不改变原状态", () => {
+  const graph = new Relations();
+  const old = { from: "A", to: "W" };
+  const incoming = { from: "B", to: "W" };
+  graph.edit({
+    add: [{ id: "A" }, { id: "B" }, { id: "W", onDemand: true }, { id: "next", dependsOn: ["A"] }],
+    needs: [old],
+  });
+  const initial = graph.snapshot();
+  const replace = { revision: graph.revision, needs: [{ ...old, remove: true }, incoming] };
+  const preview = graph.preview(replace);
+  assert.deepEqual(preview.lost, []);
+  assert.deepEqual(preview.changed, []);
+  assert.throws(() => graph.edit({ ...replace, holds: [{ id: "A", source: "x", until: "next" }] }), /cycle/);
+  assert.throws(() => graph.edit({ needs: [incoming, { from: "W", to: "B" }] }), /cycle/);
+  assert.throws(() => graph.edit({ ...replace, settle: [{ id: "B", ok: true }, { id: "missing", ok: false }] }), /Unknown/);
+  assert.throws(() => graph.edit({ remove: ["A"] }), /referenced/);
+  assert.deepEqual(graph.snapshot(), initial);
+  assert.deepEqual(graph.needers("W"), ["A"]);
+  assert.deepEqual(graph.edit(replace), preview);
+  assert.deepEqual(graph.needers("W"), ["B"]);
+  assert.throws(() => graph.apply(preview), /preview/);
+  assert.throws(() => graph.edit(replace), /revision/);
+  assert.equal(graph.revision, initial.revision + 1);
+});
+
+test("明确停止优先；失败只阻断成功后继，结束观察等齐；已结束的位置仍保留未到期的整组等待", () => {
+  const graph = new Relations();
+  graph.edit({
+    add: [{ id: "P" }, { id: "Q", dependsOn: ["P"] }, { id: "R", dependsOn: ["Q"] },
+      { id: "S", dependsOn: ["R"] }, { id: "end", observes: ["S", "other"] }, { id: "other" }, { id: "old" }],
+    holds: [{ id: "old", source: "group", until: ["R", "other"] }],
+  });
+  assert.deepEqual(graph.successors("Q"), ["R"]);
+  const stopped = graph.edit({ settle: ["P", "Q", "old"].map(id => ({ id, ok: false })) });
+  assert.deepEqual(stopped.blocked, [{ id: "R", by: "Q" }, { id: "S", by: "R" }]);
+  assert.deepEqual(stopped.ready, []);
+  assert.deepEqual(stopped.released, []);
+  assert.equal(graph.hasSuccessors("Q"), false);
+  assert.deepEqual(graph.prerequisites("end"), { dependsOn: [], observes: ["other"] });
+  assert.deepEqual(graph.holding("old"), [{ source: "group", until: ["other"] }]);
+  assert.throws(() => graph.edit({ remove: ["old"] }), /referenced/);
+  const snapshot = graph.snapshot();
+  const restored = Relations.restore(snapshot);
+  snapshot.holds[0].until!.push("P");
+  assert.throws(() => Relations.restore(snapshot), /Inconsistent/);
+  const finished = restored.edit({ settle: [{ id: "other", ok: false }] });
+  assert.deepEqual(finished.ready, ["end"]);
+  assert.deepEqual(finished.released, [{ id: "old", source: "group" }]);
+  restored.edit({ remove: ["old", "P", "Q", "R", "S", "other"] });
+  assert.equal(restored.waiting("end"), false);
+  assert.equal(restored.hasHolds, false);
+});

@@ -34,6 +34,7 @@ console.log(state.eligible()); // ['publish']，等待宿主再次选择
 | --- | --- |
 | 查询或移动初次与动态申请 | [调整准入顺序](docs/resources/state.md#调整准入顺序) |
 | 声明任务、调整前置或暂停一批任务 | [编辑任务图](docs/resources/state.md#编辑任务图) · [控制与清理](docs/resources/state.md#控制与清理) |
+| 多个位置支持同一份工作，或只等待某个位置结束 | [Relations：无票位置、需求路径和独立限制](docs/resources/relations.md) |
 | 定位受阻原因、限制并发或调整在途额度 | [查询与诊断](docs/resources/state.md#查询与诊断) · [准入与结算](docs/resources/state.md#准入与结算) · [运行中调整占用](docs/resources/state.md#运行中调整占用) |
 | 组合多个资源，或让在途项排队调整占用 | [组合换算](docs/resources/state.md#组合换算) · [动态排队](docs/resources/state.md#动态排队) · [控制等待](docs/resources/state.md#控制等待) |
 | 预演操作或保存变化 | [单操作预演](docs/resources/state.md#单操作预演) · [操作结果与状态增量](docs/resources/state.md#操作结果与状态增量) |
