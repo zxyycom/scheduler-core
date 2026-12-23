@@ -67,6 +67,41 @@ test("暂停不撤需求，晚到的调用与共享者沿完整路径传播；�
   assert.equal(restored.settled("W"), undefined);
 });
 
+test("改边后按最终暂停来源切换长短两路支持；独占路径翻转不改变自身需求", () => {
+  const graph = new Relations();
+  const a = { id: "A", source: "manual" }, b = { id: "B", source: "manual" };
+  const d = { id: "D", source: "manual" };
+  graph.edit({
+    add: [{ id: "A" }, { id: "B" }, { id: "S" }, ...["D", "X", "W", "Y"].map(id => ({ id, onDemand: true }))],
+    needs: [{ from: "W", to: "Y" }, { from: "B", to: "W" }, { from: "A", to: "S" }],
+    holds: [a, d],
+  });
+  // 逆序接入 A → X → W。先交 B 的暂停，W 也须等 X 取得许可，不能误停 Y。
+  graph.edit({ needs: [{ from: "X", to: "W" }, { from: "A", to: "X" }] });
+  for (const state of [graph, Relations.restore(graph.snapshot())]) {
+    const plan = state.preview({ holds: [b, { ...a, remove: true }] });
+    assert.deepEqual(plan.changed.toSorted(), ["A", "B", "X"]);
+    assert(!state.allowed("X") && state.allowed("X", plan));
+    assert(state.allowed("W", plan) && state.allowed("Y", plan));
+    state.apply(plan);
+
+    const resume = { ...b, remove: true }, other = { id: "B", source: "other" };
+    const stale = state.preview({ holds: [resume] });
+    const swap = state.edit({ holds: [resume, other] });
+    assert.deepEqual(swap.changed, []);
+    assert.deepEqual(swap.released, [b]);
+    assert.throws(() => state.apply(stale), /preview/);
+
+    const pause = state.edit({ holds: [a, { ...d, remove: true }] });
+    assert.deepEqual(pause.changed.toSorted(), ["A", "W", "X", "Y"]);
+    assert.deepEqual(pause.lost, []);
+    assert(state.needed("Y") && !state.allowed("Y"));
+    assert(state.needed("S") && state.allowed("S"));
+    assert(!state.held("D") && !state.needed("D") && !state.allowed("D"));
+    assert.deepEqual(state.edit({ holds: [{ ...other, remove: true }] }).changed.toSorted(), ["B", "W", "Y"]);
+  }
+});
+
 test("同次替换需求没有中间退出，预演、过期修订、未知引用和跨关系的互等都不改变原状态", () => {
   const graph = new Relations();
   const old = { from: "A", to: "W" };

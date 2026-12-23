@@ -43,9 +43,51 @@ type Position = {
   needers: Demands;
   holds: Map<string, Set<string> | undefined>;
   releases: Map<string, ConditionalHold>;
+  // 每条需求边从低层指向高层。删边不降层，反复改向可累积超过安全整数。
+  level: bigint;
   needed: boolean;
   allowed: boolean;
 };
+
+// 固定需求图上按层取最小待办。共同下游出堆前，所有可能改变的上游都已定案。
+function propagatePermissions(
+  queued: Set<string>, get: (id: string) => Position, update: (id: string, row: Position) => boolean,
+) {
+  const heap: { id: string; level: bigint }[] = [];
+  function enqueue(id: string) {
+    const level = get(id).level;
+    let i = heap.length;
+    while (i) {
+      const parent = Math.floor((i - 1) / 2);
+      if (heap[parent].level <= level) break;
+      heap[i] = heap[parent];
+      i = parent;
+    }
+    heap[i] = { id, level };
+  }
+  for (const id of queued) enqueue(id);
+  while (heap.length) {
+    const { id } = heap[0], last = heap.pop()!;
+    if (heap.length) {
+      let i = 0;
+      while (2 * i + 1 < heap.length) {
+        let child = 2 * i + 1;
+        if (child + 1 < heap.length && heap[child + 1].level < heap[child].level) child++;
+        if (last.level <= heap[child].level) break;
+        heap[i] = heap[child];
+        i = child;
+      }
+      heap[i] = last;
+    }
+    const row = get(id);
+    if (!update(id, row)) continue;
+    for (const to of row.needs.keys()) {
+      if (queued.has(to)) continue;
+      queued.add(to);
+      enqueue(to);
+    }
+  }
+}
 
 // 每类索引独立暂存，避免把正反向的不同值混在一张表里。
 // null 只表示删除；false（结束观察）和 undefined（手动暂停）都是有效值。
@@ -246,7 +288,7 @@ export class Relations {
       if (draft.has(id) || base.has(id)) throw new RangeError(`Duplicate relation object: ${id}`);
       draft.set(id, { onDemand: row.onDemand === undefined ? false : flag(row.onDemand, at + ".onDemand"),
         waiting: new Map(), successors: new Set(), needs: new Map(), needers: new Map(), holds: new Map(),
-        releases: new Map(), needed: false, allowed: false });
+        releases: new Map(), level: 0n, needed: false, allowed: false });
       demandRoots.add(id);
       return { id, row, at };
     });
@@ -265,12 +307,18 @@ export class Relations {
       }
     }
 
+    function orderAfter(parent: Position, id: string) {
+      if (get(id).level <= parent.level) write(id).level = parent.level + 1n;
+    }
     // 同一份来源集合供正反两端读取，只在本次预演内覆盖发生变化的端点对。
     function link(from: string, to: string, sources: Set<string> | null) {
-      const index = get(from).needs;
-      demands.stage(index, to, sources);
+      const owner = get(from);
+      demands.stage(owner.needs, to, sources);
       demands.stage(get(to).needers, from, sources);
-      if (index.has(to) !== !!sources) demandRoots.add(to);
+      if (owner.needs.has(to) !== !!sources) {
+        demandRoots.add(to);
+        if (sources) orderAfter(owner, to);
+      }
     }
     for (const [i, item] of items(needs, "needs").entries()) {
       const at = `needs[${i}]`;
@@ -408,26 +456,47 @@ export class Relations {
         if (until) yield* members.keys(until);
       }
     });
-    const downstream = postorder("Relation", demandRoots, key => demands.keys(get(key).needs));
-    for (const id of [...downstream].reverse()) {
-      if (removed.has(id)) continue;
-      const row = get(id);
-      let needed = !row.onDemand && row.ok === undefined;
-      let allowed = needed;
-      for (const from of demands.keys(row.needers)) {
-        const parent = get(from);
-        needed ||= parent.needed;
-        allowed ||= parent.allowed;
-        if (allowed) break;
+    if (additions.length || removed.size || finished.size || demands.changed) {
+      const downstream = postorder("Relation", demandRoots, key => demands.keys(get(key).needs));
+      for (const id of [...downstream].reverse()) {
+        if (removed.has(id)) continue;
+        const row = get(id);
+        // 新边已约束目标；仅当本层抬高才需向下修正，无须重读所有父边。
+        if (row.level > (base.get(id)?.level ?? 0n)) {
+          for (const to of demands.keys(row.needs)) orderAfter(row, to);
+        }
+        let needed = !row.onDemand && row.ok === undefined;
+        let allowed = needed;
+        for (const from of demands.keys(row.needers)) {
+          const parent = get(from);
+          needed ||= parent.needed;
+          allowed ||= parent.allowed;
+          if (allowed) break;
+        }
+        allowed &&= !restrictions.size(row.holds);
+        if (!base.has(id) || row.needed !== needed || row.allowed !== allowed) {
+          if (row.needed && !needed && row.ok === undefined) result.lost.push(id);
+          const updated = write(id);
+          updated.needed = needed;
+          updated.allowed = allowed;
+          result.changed.push(id);
+        }
       }
-      allowed &&= !restrictions.size(row.holds);
-      if (!base.has(id) || row.needed !== needed || row.allowed !== allowed) {
-        if (row.needed && !needed && row.ok === undefined) result.lost.push(id);
-        const updated = write(id);
-        updated.needed = needed;
-        updated.allowed = allowed;
+    } else if (demandRoots.size) {
+      // 仅限制来源变化，不改变需求。按最终来源求许可，不预收集未变化位置的下游。
+      function permitted(row: Position) {
+        if (!row.needed || restrictions.size(row.holds)) return false;
+        if (!row.onDemand) return true;
+        for (const from of row.needers.keys()) if (get(from).allowed) return true;
+        return false;
+      }
+      propagatePermissions(demandRoots, get, (id, row) => {
+        const allowed = permitted(row);
+        if (row.allowed === allowed) return false;
+        write(id).allowed = allowed;
         result.changed.push(id);
-      }
+        return true;
+      });
     }
 
     if (draft.size || indexes.some(index => index.changed)) result.revision = integer(this.#revision + 1, "revision");

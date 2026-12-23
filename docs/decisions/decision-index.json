@@ -16,6 +16,7 @@
       "261215-select-by-declared-constraints": "sha256:13af2958a83101848079629b42be6d067d8361ac368f30cdd88ad4b1fbbe7bab",
       "261219-admit-queued-usage-alongside-starts": "sha256:ad1f71261eb8527f6415c99d7be0520317bed86230e5a05e11252434ba7bcac1",
       "261222-order-admission-by-topology": "sha256:bffd37aa857ef1206b4590dc961150e2ce9386103bb74787050f90a8ae652329",
+      "261223-propagate-final-permissions": "sha256:a824afaaa4dbc106e0836446b2c2884b109c90f71e1fa5e73fc04bd8b7c20dbe",
       "261223-reject-proven-wait-cycles": "sha256:b793a6b07ee3cfee64a39252dacd9698e46312faa8b0ab462622612fbe03ad24",
       "261223-separate-work-and-request-pauses": "sha256:1e75e9ffbb444e18bf1286aa745b3c7c32c93a51893a50e15aa0c54352e8bd61"
     },
@@ -236,6 +237,22 @@
           "summary": "保留延迟复查，索引以调整后的队列为准"
         }
       ]
+    },
+    "261223-propagate-final-permissions": {
+      "name": "propagate-final-permissions",
+      "sourcePath": "261223-propagate-final-permissions.md",
+      "title": "位置限制按来源保存，沿需求只传播最终许可的变化",
+      "status": "active",
+      "alignment": "aligned",
+      "createdAt": "2026-12-23T12:07:09Z",
+      "purpose": "共享工作保留每条限制的解除条件，局部暂停不必遍历仍获许可的整个分支",
+      "background": "一处暂停可由其他位置继续支持，逐项传播又会在支持来源互换时制造中间停发",
+      "decision": "固定需求图上按依赖顺序处理本次最终限制，许可不变即止；改图和结算另行重算需求",
+      "tags": [
+        "dynamic-graph",
+        "scheduling"
+      ],
+      "relations": []
     },
     "261223-reject-proven-wait-cycles": {
       "name": "reject-proven-wait-cycles",
