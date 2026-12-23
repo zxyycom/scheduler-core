@@ -9,7 +9,7 @@ import {
   type Change, type Commit, type Configuration, type Delta, type Mutation, type Preview, type UsageControl, type UsageUpdate,
 } from "./delta.ts";
 import { rank, Ready, type Blocker, type Candidate } from "./ready.ts";
-import { UsageQueue } from "./queue.ts";
+import { UsageQueue, type RegistrationChange } from "./queue.ts";
 import { checkOrder, relocate, topological } from "./order.ts";
 
 export type {
@@ -971,7 +971,7 @@ export class State {
     }));
   }
 
-  #enqueue(change: Extract<Change, { kind: "queued" | "preCancelled" }>, replay = false): Plan<QueuedUsage> {
+  #enqueue(change: RegistrationChange, source: "live" | "replay" = "live"): Plan<QueuedUsage> {
     const { requestId, id, run, uses } = change;
     if (!this.ticket(id, run)) throw new Error(`Invalid queued execution for ${id}`);
     this.#checkQuotas({ id, uses }, "queueUsage");
@@ -985,8 +985,7 @@ export class State {
       if (index < 0) throw new RangeError(`Not in admission queue: ${anchor.id}`);
       order.splice(index + ("after" in position ? 1 : 0), 0, id);
     }
-    const mode = replay && change.kind === "queued" ? "replay" : change.kind;
-    const { status, need } = this.#queue.check(requestId, id, uses, mode);
+    const { status, need } = this.#queue.checkRegistration(change, source);
     const request = Object.freeze({ requestId, id, run, uses, status });
     if (status === "deadlock" || status === "exceeded") return { change: null, result: request };
     const queuedAt = this.#revision + 1;
@@ -1251,7 +1250,7 @@ export class State {
     switch (change.kind) {
       case "condition": case "limit": return this.#configuration(change);
       case "resident": return this.#resident(change.id, change.run, change.resident);
-      case "queued": case "preCancelled": return this.#enqueue(change, true);
+      case "queued": case "preCancelled": return this.#enqueue(change, "replay");
       case "usagePaused": case "usageResumed": case "cancelled":
         return this.#controlUsage(change.kind, change.requestId);
       case "granted": {

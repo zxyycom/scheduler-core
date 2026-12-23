@@ -130,6 +130,10 @@ import { State } from "../src/state.ts";
   assert.equal(s.queueUsage(b, { gpu: 3 }, "increase").result.status, "exceeded");
 }
 
+function reasons(state: State) {
+  return Object.fromEntries(state.stalledUsages().map(row => [row.requestId, row.reason]));
+}
+
 // A limit cut strands A and B. D holding an otherwise unused resource
 // cannot turn D -> C -> A <-> B into a cycle involving C.
 for (const extra of [false, true]) {
@@ -159,23 +163,25 @@ for (const extra of [false, true]) {
     old.settle(old.ticket("A", a.run)!);
     old.settle(old.ticket("B", b.run)!);
     assert.equal(old.admit().delta, null);
-    assert.deepEqual(old.stalledUsages().map(row => row.reason), ["deadlock", "deadlock"]);
+    assert.deepEqual(reasons(old), { C: "deadlock", D: "deadlock" });
   } else assert.throws(() => State.restore(base, [history]), /empty state transition/);
   const tail = s.queueUsage(c, { cpu: 1 }, "C");
   assert.equal(tail.result.status, "pending");
   const restored = State.restore(base, [tail.delta]);
-  assert.deepEqual(restored.stalledUsages().map(row => row.reason), ["deadlock", "deadlock", "blocked", "blocked"]);
+  assert.deepEqual(reasons(restored), { A: "deadlock", B: "deadlock", C: "blocked", D: "blocked" });
 }
 
-// Only the size of D's request varies. At capacity 3, 2+1 units block
-// together at demand 1; only the 2 matters at 2; either blocks at 3.
+// Compare registration before and after the same cut. With 2+1 held at
+// capacity 3, both block together at demand 1, only the 2 at 2, either at 3.
 for (const [holdings, demand, closes] of [
   [[2, 1], 1, true], [[2, 1], 2, false], [[2, 1], 3, true],
-  [[2, 2, 1], 2, false], [[2, 2, 1], 3, true],
+  [[2, 2, 1], 2, false],
   [[2, 2, 1, 1], 3, true], // Returning 2+1 suffices, 2 alone does not.
+  [[2, 2, 1, 1], 4, true], // Keeping 2+1 blocks D, 2 alone does not.
 ] as const) {
+  const scenario = `holdings=${holdings}, demand=${demand}`;
   const capacity = holdings.reduce((sum: number, n) => sum + n, 0);
-  const s = new State({ limits: { p: capacity + demand, q: 1 } });
+  const s = new State({ limits: { p: 2 * capacity, q: 1 } });
   const owners = holdings.map((p, i) => ({ id: String(i), uses: { p } }));
   s.edit({ add: [...owners, { id: "D", uses: { q: 1 } }] });
   const tickets = owners.map(() => s.select().result!);
@@ -186,8 +192,8 @@ for (const [holdings, demand, closes] of [
   const early = s.fork();
   early.queueUsage(early.ticket(last.id, last.run)!, { q: 1 }, "last");
   early.setLimit("p", capacity);
-  const row = early.stalledUsages().find(r => r.requestId === "last");
-  assert.equal(row?.reason, closes ? "deadlock" : "blocked");
+  const others = Object.fromEntries(tickets.map(ticket => [ticket.id, "deadlock"]));
+  assert.deepEqual(reasons(early), { ...others, D: "deadlock", last: closes ? "deadlock" : "blocked" }, scenario);
   s.setLimit("p", capacity);
-  assert.equal(s.queueUsage(last, { q: 1 }, "last").result.status, closes ? "deadlock" : "pending");
+  assert.equal(s.queueUsage(last, { q: 1 }, "last").result.status, closes ? "deadlock" : "pending", scenario);
 }

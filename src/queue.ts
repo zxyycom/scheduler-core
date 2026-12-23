@@ -1,8 +1,10 @@
+import type { Change } from "./delta.ts";
 import { sameUses, waiting, type Entry, type QueueData, type QueuedUsage, type Registration, type Uses } from "./model.ts";
 import type { Ready } from "./ready.ts";
-import { waitingCycles } from "./waiting.ts";
+import { waitingCycles, type Shortage } from "./waiting.ts";
 
 export type UsageStall = QueuedUsage & { reason: "paused" | "external" | "deadlock" | "blocked" };
+export type RegistrationChange = Extract<Change, { kind: "queued" | "preCancelled" }>;
 type Admission = { status: "pending"; need: Uses } | { status: "cancelled" | "exceeded" | "deadlock"; need?: never };
 
 function units(uses: Uses, key: string) {
@@ -83,12 +85,12 @@ export class UsageQueue {
     return totals;
   }
 
-  check(requestId: string, id: string, target: Uses, mode: "queued" | "preCancelled" | "replay"): Admission {
+  checkRegistration({ requestId, id, uses: target, kind }: RegistrationChange, source: "live" | "replay"): Admission {
     if (this.#history.has(requestId) || this.#retired.has(requestId)) {
       throw new Error(`Duplicate usage request ${requestId}`);
     }
     if (this.#active.has(id)) throw new Error(`Already waiting for usage on ${id}`);
-    if (mode === "preCancelled") return { status: "cancelled" };
+    if (kind === "preCancelled") return { status: "cancelled" };
     if (this.residents.has(id)) throw new Error(`Resident ${id} cannot promise completion after admission`);
     const held = this.#held(id);
     const need = increases(held, target);
@@ -102,13 +104,14 @@ export class UsageQueue {
     // Joining cannot close a cycle unless an existing waiter needs a pool
     // held by this ticket. This also excludes every non-holder.
     if (blocked && Object.keys(held).some(key => this.#byQuota.has(key))) {
-      const closed = this.#reduce(this.#residentUnits(), true, { id, need });
-      if (closed.remaining.has(id) && closed.cycles().has(id)) {
+      const check = this.#simulateCompletions(this.#residentUnits(), "cycles", { id, need });
+      if (check.cycleMembers?.has(id)) {
         // Older v2 writers accepted a cycle if returning this ticket alone
         // could not satisfy another holder's entire multi-pool request.
-        if (mode !== "replay") return { status: "deadlock" };
-        for (const other of closed.remaining.keys()) {
-          if (other !== id && closed.fits(other, this.#holders.get(other)!, held)) return { status: "deadlock" };
+        if (source !== "replay") return { status: "deadlock" };
+        for (const other of check.remaining.keys()) {
+          const otherNeed = this.#holders.get(other);
+          if (otherNeed && check.fits(other, otherNeed, held)) return { status: "deadlock" };
         }
       }
     }
@@ -118,7 +121,9 @@ export class UsageQueue {
   // Diagnostics never assume a resume or an external release. A rejection
   // needs stronger evidence: even allowing resumption, a shortage must depend
   // on another waiting holder, not just on a resident or the ticket itself.
-  #reduce(resident: ReadonlyMap<string, number>, proveCycle: boolean, candidate?: { id: string; need: Uses }) {
+  #simulateCompletions(
+    resident: ReadonlyMap<string, number>, mode: "current" | "cycles", candidate?: { id: string; need: Uses },
+  ) {
     const held = new Map(this.#waitingUnits);
     if (candidate) this.#account(held, candidate.id);
 
@@ -126,23 +131,23 @@ export class UsageQueue {
     // held total permitting this increase. Keep actual debt after a limit cut.
     const threshold = (id: string, key: string, n: number) => {
       const available = this.#pools.get(key)!.limit - (resident.get(key) ?? 0) - n;
-      return proveCycle ? Math.max(available, units(this.#held(id), key)) : available;
+      return mode === "cycles" ? Math.max(available, units(this.#held(id), key)) : available;
     };
     const remaining = new Map<string, number>();
-    const shortages = new Map<string, { id: string; at: number }[]>();
+    const shortages = new Map<string, Shortage[]>();
     const ready: string[] = [];
     const consider = (id: string, need: Uses) => {
-      if (!proveCycle && this.pending(id)?.status === "paused") {
+      if (mode === "current" && this.pending(id)?.status === "paused") {
         remaining.set(id, 0);
         return;
       }
       let count = 0;
       for (const [key, n] of Object.entries(need)) {
-        const at = threshold(id, key, n);
-        if ((held.get(key) ?? 0) <= at) continue;
+        const maxHeld = threshold(id, key, n);
+        if ((held.get(key) ?? 0) <= maxHeld) continue;
         let bucket = shortages.get(key);
         if (!bucket) shortages.set(key, bucket = []);
-        bucket.push({ id, at });
+        bucket.push({ taskId: id, maxHeld });
         count++;
       }
       if (count) remaining.set(id, count);
@@ -151,7 +156,7 @@ export class UsageQueue {
     for (const [id, need] of this.#holders) consider(id, need);
     if (candidate) consider(candidate.id, candidate.need);
     if (ready.length) {
-      for (const bucket of shortages.values()) bucket.sort((a, b) => a.at - b.at);
+      for (const bucket of shortages.values()) bucket.sort((a, b) => a.maxHeld - b.maxHeld);
     }
     for (const id of ready) {
       // Completion returns the original holdings, not the entire target.
@@ -159,8 +164,8 @@ export class UsageQueue {
         const total = held.get(key)! - n;
         held.set(key, total);
         const bucket = shortages.get(key);
-        while (bucket?.length && bucket[bucket.length - 1]!.at >= total) {
-          const next = bucket.pop()!.id;
+        while (bucket?.length && bucket[bucket.length - 1]!.maxHeld >= total) {
+          const next = bucket.pop()!.taskId;
           const count = remaining.get(next)! - 1;
           if (count) remaining.set(next, count);
           else {
@@ -172,24 +177,25 @@ export class UsageQueue {
     }
     const fits = (id: string, demand: Uses, without?: Uses) => Object.entries(demand).every(([key, n]) =>
       (held.get(key) ?? 0) - (without ? units(without, key) : 0) <= threshold(id, key, n));
-    const cycles = () => waitingCycles(remaining.keys(), shortages, id => this.#held(id));
-    return { remaining, fits, cycles };
+    const cycleMembers = mode === "cycles" && remaining.size > 1 && (!candidate || remaining.has(candidate.id))
+      ? waitingCycles(remaining.keys(), shortages, id => this.#held(id))
+      : undefined;
+    return { remaining, fits, cycleMembers };
   }
 
   stalled(): UsageStall[] {
     if (!this.size) return [];
     const resident = this.#residentUnits();
-    const { remaining, fits } = this.#reduce(resident, false);
-    const closed = remaining.size ? this.#reduce(resident, true) : undefined;
-    const cycles = closed?.cycles();
+    const { remaining, fits } = this.#simulateCompletions(resident, "current");
+    const check = remaining.size ? this.#simulateCompletions(resident, "cycles") : undefined;
     const result: UsageStall[] = [];
     for (const row of this.#active.values()) {
       const { id } = row;
       if (row.status === "paused") result.push({ ...row, reason: "paused" });
-      else if (cycles?.has(id)) result.push({ ...row, reason: "deadlock" });
-      else if (remaining.has(id)) result.push({ ...row, reason: closed?.remaining.has(id) ? "blocked" : "external" });
+      else if (check?.cycleMembers?.has(id)) result.push({ ...row, reason: "deadlock" });
+      else if (remaining.has(id)) result.push({ ...row, reason: check?.remaining.has(id) ? "blocked" : "external" });
       else if (!this.#holders.has(id) && !fits(id, row.uses)) {
-        result.push({ ...row, reason: closed && !closed.fits(id, row.uses) ? "blocked" : "external" });
+        result.push({ ...row, reason: check && !check.fits(id, row.uses) ? "blocked" : "external" });
       }
     }
     return result;
