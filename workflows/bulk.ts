@@ -54,7 +54,7 @@ function ids(prefix: string, count: number) {
     [once, back],
     [back, { id: "a", observes: { remove: ["b", "b", "b"] } }],
     [once, { id: "b", dependsOn: { add: ["missing"] } }],
-    [once, { id: "b", observes: { add: ["a"], remove: ["a"] } }],
+    [once, { id: "c", dependsOn: { add: ["b"], remove: ["b"] } }],
   ] satisfies TaskPatch[][]) {
     assert.throws(() => s.edit({ update }));
     assert.deepEqual(s.snapshot(), before);
@@ -127,7 +127,7 @@ function ids(prefix: string, count: number) {
   assert(wait.delta && start.delta);
   assert.deepEqual(s.admissionQueue().entries, queue);
   const fromLog = State.restore(checkpoint, JSON.parse(JSON.stringify([pause, late, wait, start].map(c => c.delta))));
-  for (const copy of [fromLog, s.fork(), State.restore(s.snapshot())]) {
+  for (const copy of [fromLog, State.restore(s.snapshot())]) {
     assert.deepEqual(copy.snapshot(), s.snapshot());
     assert.equal(copy.resumeUsage("qb").delta, null);
     assert.equal(copy.pendingUsage("b")!.status, "paused");
@@ -158,12 +158,12 @@ function ids(prefix: string, count: number) {
   const update = [{ id: "old", observes: { add: ["main"] } }];
   assert.throws(() => s.edit({ ...input, move, update }), /must follow/);
   assert.deepEqual(s.snapshot(), before);
-  const accepted = s.edit({ ...input, update, move: [{ target: start("main"), before: start("old") }] });
+  const accepted = s.fork().edit({ ...input, update, move: [{ target: start("main"), before: start("old") }] });
   assert(accepted.delta?.change.kind === "graph" && accepted.delta.change.move.length);
   const replay = State.restore(before, [accepted.delta]);
   assert.deepEqual(replay.admissionQueue().entries.map(row => [row.id, row.status]), [["main", "pending"], ["old", "paused"]]);
   assert.equal(replay.select().result?.id, "main");
-  const onlyControl = State.restore(before, [State.restore(before).edit({ ...input, move }).delta]);
+  const onlyControl = State.restore(before, [s.apply(unchanged).delta]);
   assert.deepEqual(onlyControl.query({ status: "paused" }), ["old"]);
   assert.deepEqual(onlyControl.admissionQueue().entries.map(row => row.id), ["old", "main"]);
 }

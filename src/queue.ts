@@ -220,7 +220,7 @@ export class UsageQueue {
     let group = this.#byTask.get(id);
     if (!group) this.#byTask.set(id, group = new Set());
     group.add(requestId);
-    if (!need) return;
+    if (!need) return request;
     if (Object.keys(this.#held(id)).length) {
       this.#holders.set(id, need);
       this.#account(this.#waitingUnits, id);
@@ -230,27 +230,24 @@ export class UsageQueue {
       if (!bucket) this.#byQuota.set(key, bucket = new Set());
       bucket.add(id);
     }
-    this.refresh(requestId);
+    return this.refresh(requestId);
   }
 
   transition(requestId: string, status: Exclude<QueuedUsage["status"], "deadlock">, statusAt: number) {
     const row = this.#history.get(requestId)!;
     const { id } = row.request;
     const request = Object.freeze({ ...row.request, status });
-    const updated = { ...row, request, statusAt };
-    this.#history.set(requestId, updated);
+    this.#history.set(requestId, { ...row, request, statusAt });
+    if (waiting(status)) return this.refresh(requestId);
+
     if (status === "granted") this.#lastGrant.set(id, requestId);
     const need = this.pendingNeed(row.request);
-    if (waiting(status)) {
-      return this.refresh(requestId);
-    } else {
-      this.#ready.leave(id);
-      this.#active.delete(id);
-      if (this.#holders.delete(id)) this.#account(this.#waitingUnits, id, -1);
-      for (const key of Object.keys(need)) {
-        const bucket = this.#byQuota.get(key);
-        if (bucket?.delete(id) && !bucket.size) this.#byQuota.delete(key);
-      }
+    this.#ready.leave(id);
+    this.#active.delete(id);
+    if (this.#holders.delete(id)) this.#account(this.#waitingUnits, id, -1);
+    for (const key of Object.keys(need)) {
+      const bucket = this.#byQuota.get(key);
+      if (bucket?.delete(id) && !bucket.size) this.#byQuota.delete(key);
     }
     return request;
   }

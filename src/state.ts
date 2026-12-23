@@ -994,8 +994,7 @@ export class State {
       publish: () => {
         if (order) this.#ready.reorder(order);
         else if (need) this.#ready.append(id);
-        this.#queue.register({ queuedAt, request, statusAt: queuedAt }, need);
-        return this.#queue.get(requestId)!;
+        return this.#queue.register({ queuedAt, request, statusAt: queuedAt }, need);
       },
     };
   }
