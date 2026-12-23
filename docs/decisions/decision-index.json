@@ -16,6 +16,7 @@
       "261215-select-by-declared-constraints": "sha256:13af2958a83101848079629b42be6d067d8361ac368f30cdd88ad4b1fbbe7bab",
       "261219-admit-queued-usage-alongside-starts": "sha256:ad1f71261eb8527f6415c99d7be0520317bed86230e5a05e11252434ba7bcac1",
       "261222-order-admission-by-topology": "sha256:bffd37aa857ef1206b4590dc961150e2ce9386103bb74787050f90a8ae652329",
+      "261223-reject-proven-wait-cycles": "sha256:b7991eb78f1c661a19afa78eff7288f2597d320bc410a63fdf93c95393304205",
       "261223-separate-work-and-request-pauses": "sha256:1e75e9ffbb444e18bf1286aa745b3c7c32c93a51893a50e15aa0c54352e8bd61"
     },
     "metadata": "sha256:f072a7f67ac9bc191153034906027cabefa5e80bd40e104327b177a6bf9e0d0f"
@@ -235,6 +236,22 @@
           "summary": "保留延迟复查，索引以调整后的队列为准"
         }
       ]
+    },
+    "261223-reject-proven-wait-cycles": {
+      "name": "reject-proven-wait-cycles",
+      "sourcePath": "261223-reject-proven-wait-cycles.md",
+      "title": "按资源短缺的反馈路径区分互等与受牵连",
+      "status": "active",
+      "alignment": "aligned",
+      "createdAt": "2026-12-23T09:57:33Z",
+      "purpose": "拒绝参与资源互等的新申请，保留环外等待和已经登记的事实",
+      "background": "可完成者归还后的剩余集合还包含环外等待者；只看单次归还又会漏掉同时缺多池的环",
+      "decision": "在仍短缺的池上验证持有量能影响获配，按票间往返路径判断互等，恢复保留旧版已接受的申请",
+      "tags": [
+        "admission",
+        "scheduling"
+      ],
+      "relations": []
     },
     "261223-separate-work-and-request-pauses": {
       "name": "separate-work-and-request-pauses",

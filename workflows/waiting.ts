@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { deltaFor } from "../src/delta.ts";
 import { State } from "../src/state.ts";
 
 // An externally controlled release is not an autonomous completion and is
@@ -127,4 +128,66 @@ import { State } from "../src/state.ts";
   assert.equal(s.admit().result?.id, "b");
   assert.equal(s.usage().quotas.gpu.used, 3);
   assert.equal(s.queueUsage(b, { gpu: 3 }, "increase").result.status, "exceeded");
+}
+
+// A limit cut strands A and B. D holding an otherwise unused resource
+// cannot turn D -> C -> A <-> B into a cycle involving C.
+for (const extra of [false, true]) {
+  const s = new State({ limits: { cpu: 1, gpu: 2, io: 1, spare: 1 } });
+  s.edit({ add: [
+    { id: "A", uses: { cpu: 1 } }, { id: "B", uses: { gpu: 1 } },
+    { id: "C", uses: { io: 1 } }, { id: "D", uses: { spare: 1 } },
+  ] });
+  const a = s.select().result!, b = s.select().result!, c = s.select().result!, d = s.select().result!;
+  s.queueUsage(a, { gpu: 1 }, "A");
+  s.queueUsage(b, { cpu: 1 }, "B");
+  s.setLimit("gpu", 1);
+  s.queueUsage(d, extra ? { io: 1, cpu: 1 } : { io: 1 }, "D");
+  const base = s.snapshot();
+  // C -> D closes a second cycle even if D also waits for CPU from A.
+  const rejected = s.queueUsage(c, { spare: 1 }, "C");
+  assert.equal(rejected.result.status, "deadlock");
+  assert.equal(rejected.delta, null);
+  assert.deepEqual(s.snapshot(), base);
+  const history = deltaFor(base.revision, base.identity, {
+    kind: "queued", requestId: "C", ...c, uses: { spare: 1 },
+  }, false);
+  if (extra) {
+    // Older v2 writers admitted this request. Ending A and B cannot
+    // resolve it, and replay must not silently cancel either C or D.
+    const old = State.restore(base, [history]);
+    old.settle(old.ticket("A", a.run)!);
+    old.settle(old.ticket("B", b.run)!);
+    assert.equal(old.admit().delta, null);
+    assert.deepEqual(old.stalledUsages().map(row => row.reason), ["deadlock", "deadlock"]);
+  } else assert.throws(() => State.restore(base, [history]), /empty state transition/);
+  const tail = s.queueUsage(c, { cpu: 1 }, "C");
+  assert.equal(tail.result.status, "pending");
+  const restored = State.restore(base, [tail.delta]);
+  assert.deepEqual(restored.stalledUsages().map(row => row.reason), ["deadlock", "deadlock", "blocked", "blocked"]);
+}
+
+// Only the size of D's request varies. At capacity 3, 2+1 units block
+// together at demand 1; only the 2 matters at 2; either blocks at 3.
+for (const [holdings, demand, closes] of [
+  [[2, 1], 1, true], [[2, 1], 2, false], [[2, 1], 3, true],
+  [[2, 2, 1], 2, false], [[2, 2, 1], 3, true],
+  [[2, 2, 1, 1], 3, true], // Returning 2+1 suffices, 2 alone does not.
+] as const) {
+  const capacity = holdings.reduce((sum: number, n) => sum + n, 0);
+  const s = new State({ limits: { p: capacity + demand, q: 1 } });
+  const owners = holdings.map((p, i) => ({ id: String(i), uses: { p } }));
+  s.edit({ add: [...owners, { id: "D", uses: { q: 1 } }] });
+  const tickets = owners.map(() => s.select().result!);
+  const d = s.select().result!;
+  const last = tickets.pop()!;
+  for (const ticket of tickets) s.queueUsage(ticket, { q: 1 }, ticket.id);
+  s.queueUsage(d, { p: demand }, "D");
+  const early = s.fork();
+  early.queueUsage(early.ticket(last.id, last.run)!, { q: 1 }, "last");
+  early.setLimit("p", capacity);
+  const row = early.stalledUsages().find(r => r.requestId === "last");
+  assert.equal(row?.reason, closes ? "deadlock" : "blocked");
+  s.setLimit("p", capacity);
+  assert.equal(s.queueUsage(last, { q: 1 }, "last").result.status, closes ? "deadlock" : "pending");
 }

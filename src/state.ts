@@ -971,7 +971,7 @@ export class State {
     }));
   }
 
-  #enqueue(change: Extract<Change, { kind: "queued" | "preCancelled" }>): Plan<QueuedUsage> {
+  #enqueue(change: Extract<Change, { kind: "queued" | "preCancelled" }>, replay = false): Plan<QueuedUsage> {
     const { requestId, id, run, uses } = change;
     if (!this.ticket(id, run)) throw new Error(`Invalid queued execution for ${id}`);
     this.#checkQuotas({ id, uses }, "queueUsage");
@@ -985,7 +985,8 @@ export class State {
       if (index < 0) throw new RangeError(`Not in admission queue: ${anchor.id}`);
       order.splice(index + ("after" in position ? 1 : 0), 0, id);
     }
-    const { status, need } = this.#queue.check(requestId, id, uses, change.kind === "preCancelled");
+    const mode = replay && change.kind === "queued" ? "replay" : change.kind;
+    const { status, need } = this.#queue.check(requestId, id, uses, mode);
     const request = Object.freeze({ requestId, id, run, uses, status });
     if (status === "deadlock" || status === "exceeded") return { change: null, result: request };
     const queuedAt = this.#revision + 1;
@@ -1250,7 +1251,7 @@ export class State {
     switch (change.kind) {
       case "condition": case "limit": return this.#configuration(change);
       case "resident": return this.#resident(change.id, change.run, change.resident);
-      case "queued": case "preCancelled": return this.#enqueue(change);
+      case "queued": case "preCancelled": return this.#enqueue(change, true);
       case "usagePaused": case "usageResumed": case "cancelled":
         return this.#controlUsage(change.kind, change.requestId);
       case "granted": {

@@ -1,5 +1,6 @@
 import { sameUses, waiting, type Entry, type QueueData, type QueuedUsage, type Registration, type Uses } from "./model.ts";
 import type { Ready } from "./ready.ts";
+import { waitingCycles } from "./waiting.ts";
 
 export type UsageStall = QueuedUsage & { reason: "paused" | "external" | "deadlock" | "blocked" };
 type Admission = { status: "pending"; need: Uses } | { status: "cancelled" | "exceeded" | "deadlock"; need?: never };
@@ -82,12 +83,12 @@ export class UsageQueue {
     return totals;
   }
 
-  check(requestId: string, id: string, target: Uses, cancelled: boolean): Admission {
+  check(requestId: string, id: string, target: Uses, mode: "queued" | "preCancelled" | "replay"): Admission {
     if (this.#history.has(requestId) || this.#retired.has(requestId)) {
       throw new Error(`Duplicate usage request ${requestId}`);
     }
     if (this.#active.has(id)) throw new Error(`Already waiting for usage on ${id}`);
-    if (cancelled) return { status: "cancelled" };
+    if (mode === "preCancelled") return { status: "cancelled" };
     if (this.residents.has(id)) throw new Error(`Resident ${id} cannot promise completion after admission`);
     const held = this.#held(id);
     const need = increases(held, target);
@@ -101,12 +102,13 @@ export class UsageQueue {
     // Joining cannot close a cycle unless an existing waiter needs a pool
     // held by this ticket. This also excludes every non-holder.
     if (blocked && Object.keys(held).some(key => this.#byQuota.has(key))) {
-      const { remaining, fits } = this.#reduce(this.#residentUnits(), true, { id, need });
-      // At the fixed point, removing this ticket must unblock at least one
-      // other holder. Otherwise it only joined a pre-existing stall.
-      if (remaining.has(id)) {
-        for (const other of remaining.keys()) {
-          if (other !== id && fits(other, this.#holders.get(other)!, held)) return { status: "deadlock" };
+      const closed = this.#reduce(this.#residentUnits(), true, { id, need });
+      if (closed.remaining.has(id) && closed.cycles().has(id)) {
+        // Older v2 writers accepted a cycle if returning this ticket alone
+        // could not satisfy another holder's entire multi-pool request.
+        if (mode !== "replay") return { status: "deadlock" };
+        for (const other of closed.remaining.keys()) {
+          if (other !== id && closed.fits(other, this.#holders.get(other)!, held)) return { status: "deadlock" };
         }
       }
     }
@@ -170,7 +172,8 @@ export class UsageQueue {
     }
     const fits = (id: string, demand: Uses, without?: Uses) => Object.entries(demand).every(([key, n]) =>
       (held.get(key) ?? 0) - (without ? units(without, key) : 0) <= threshold(id, key, n));
-    return { remaining, fits };
+    const cycles = () => waitingCycles(remaining.keys(), shortages, id => this.#held(id));
+    return { remaining, fits, cycles };
   }
 
   stalled(): UsageStall[] {
@@ -178,11 +181,13 @@ export class UsageQueue {
     const resident = this.#residentUnits();
     const { remaining, fits } = this.#reduce(resident, false);
     const closed = remaining.size ? this.#reduce(resident, true) : undefined;
+    const cycles = closed?.cycles();
     const result: UsageStall[] = [];
     for (const row of this.#active.values()) {
       const { id } = row;
       if (row.status === "paused") result.push({ ...row, reason: "paused" });
-      else if (remaining.has(id)) result.push({ ...row, reason: closed?.remaining.has(id) ? "deadlock" : "external" });
+      else if (cycles?.has(id)) result.push({ ...row, reason: "deadlock" });
+      else if (remaining.has(id)) result.push({ ...row, reason: closed?.remaining.has(id) ? "blocked" : "external" });
       else if (!this.#holders.has(id) && !fits(id, row.uses)) {
         result.push({ ...row, reason: closed && !closed.fits(id, row.uses) ? "blocked" : "external" });
       }
