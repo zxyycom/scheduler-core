@@ -49,50 +49,37 @@ type Position = {
   allowed: boolean;
 };
 
-// 固定需求图上按层取最小待办。共同下游出堆前，所有可能改变的上游都已定案。
-function propagatePermissions(
-  queued: Set<string>,
-  get: (id: string) => Position,
-  updatePermission: (id: string, row: Position) => boolean,
-) {
-  const heap: { id: string; level: bigint }[] = [];
-  function enqueue(id: string) {
-    const level = get(id).level;
+// 固定需求图上每个位置只入堆一次，取出前它自己的许可和层号不会变。
+class PermissionQueue {
+  #heap: { id: string; row: Position }[] = [];
+
+  add(id: string, row: Position) {
+    const heap = this.#heap;
     let i = heap.length;
     while (i) {
       const parent = Math.floor((i - 1) / 2);
-      if (heap[parent].level <= level) break;
+      if (heap[parent].row.level <= row.level) break;
       heap[i] = heap[parent];
       i = parent;
     }
-    heap[i] = { id, level };
+    heap[i] = { id, row };
   }
-  function dequeue() {
+
+  take() {
+    const heap = this.#heap;
     const last = heap.pop();
     if (!last || !heap.length) return last;
     const first = heap[0];
     let i = 0;
     while (2 * i + 1 < heap.length) {
       let child = 2 * i + 1;
-      if (child + 1 < heap.length && heap[child + 1].level < heap[child].level) child++;
-      if (last.level <= heap[child].level) break;
+      if (child + 1 < heap.length && heap[child + 1].row.level < heap[child].row.level) child++;
+      if (last.row.level <= heap[child].row.level) break;
       heap[i] = heap[child];
       i = child;
     }
     heap[i] = last;
     return first;
-  }
-
-  for (const id of queued) enqueue(id);
-  for (let next = dequeue(); next; next = dequeue()) {
-    const { id } = next;
-    const row = get(id);
-    if (!updatePermission(id, row)) continue;
-    for (const to of row.needs.keys()) {
-      if (queued.has(to)) continue;
-      queued.add(to);
-      enqueue(to);
-    }
   }
 }
 
@@ -497,13 +484,21 @@ export class Relations {
         for (const from of row.needers.keys()) if (get(from).allowed) return true;
         return false;
       }
-      propagatePermissions(demandRoots, get, (id, row) => {
+      // 共同下游出堆前，所有可能改变的上游都已定案。
+      const pending = new PermissionQueue();
+      for (const id of demandRoots) pending.add(id, get(id));
+      for (let next = pending.take(); next; next = pending.take()) {
+        const { id, row } = next;
         const allowed = permitted(row);
-        if (row.allowed === allowed) return false;
+        if (row.allowed === allowed) continue;
         write(id).allowed = allowed;
         result.changed.push(id);
-        return true;
-      });
+        for (const to of row.needs.keys()) {
+          if (demandRoots.has(to)) continue;
+          demandRoots.add(to);
+          pending.add(to, get(to));
+        }
+      }
     }
 
     if (draft.size || indexes.some(index => index.changed)) result.revision = integer(this.#revision + 1, "revision");
