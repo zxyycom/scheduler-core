@@ -97,6 +97,13 @@ export class Relations {
   hasSuccessors(id: string) { return this.#get(id).successors.size > 0; }
   successors(id: string) { return [...this.#get(id).successors]; }
   needs(id: string) { return [...this.#get(id).needs.keys()]; }
+  demands(from: string) { return this.#appendNeeds(from, []); }
+  #appendNeeds(from: string, rows: Need[]) {
+    for (const [to, sources] of this.#get(from).needs) {
+      for (const source of sources) rows.push({ from, to, ...(source && { source }) });
+    }
+    return rows;
+  }
   // 反查不依赖需求边最初的登记顺序；快照按需求方保存，恢复时也只按引用返回。
   needers(id: string) { return [...this.#get(id).needers.keys()].sort(); }
   held(id: string, source?: string) {
@@ -113,9 +120,7 @@ export class Relations {
       const { dependsOn, observes } = this.prerequisites(id);
       data.add.push({ id, ...(row.onDemand && { onDemand: true }), ...(dependsOn.length && { dependsOn }),
         ...(observes.length && { observes }) });
-      for (const [to, sources] of row.needs) {
-        for (const source of sources) data.needs.push({ from: id, to, ...(source && { source }) });
-      }
+      if (row.needs.size) this.#appendNeeds(id, data.needs);
       for (const hold of this.holding(id)) data.holds.push({ id, ...hold });
       if (row.ok !== undefined) data.settle.push({ id, ok: row.ok });
     }

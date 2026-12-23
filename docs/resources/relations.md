@@ -45,7 +45,9 @@ console.log(graph.allowed("Y")); // true
 
 - `changed` 列出新增对象，以及 `needed(id)` 或 `allowed(id)` 变化的对象。前者问是否仍有需求；后者要求至少一条完整路径沿途都没有限制。二者均不判断前置、资源或接收方是否就绪。`lost` 列出刚失去最后一份需求、自己尚未结算的工作，供宿主判断是否通知停止；这不是停止确认或归还。
 - `ready` 只列刚等齐前置的位置。新增且没有前置的位置由宿主直接检查。`blocked` 给出 `{ id, by }`，指向造成阻断的直接前置。`released` 给出解除的 `{ id, source }`，同一位置可能还有其他限制。
-- `waiting(id)`、`prerequisites(id)`、`successors(id)` 和 `hasSuccessors(id)` 只看未解除前置；`settled(id)` 返回成功、失败或尚未确认（`true`、`false`、`undefined`）。`needs(id)` 与 `needers(id)` 查直接端点，不重复列出多份来源。`held(id, source?)`、`holding(id)` 查本位置的直接原因及剩余条件；`hasHolds` 表示图中仍有直接限制。先用 `has(id)` 区分未知对象与已知但尚未结算的对象。
+- `waiting(id)`、`prerequisites(id)`、`successors(id)` 和 `hasSuccessors(id)` 只看未解除前置；`settled(id)` 返回成功、失败或尚未确认（`true`、`false`、`undefined`）。先用 `has(id)` 区分未知对象与已知但尚未结算的对象。
+- `needs(id)` 与 `needers(id)` 查直接端点，不重复列出多份来源。要逐份撤回一个位置提出的直接需求，用 `demands(id)` 取得含原来源的 `{ from, to, source? }` 列表，给每项加 `remove: true` 后一次交给 `edit({ needs })`。
+- `held(id, source?)`、`holding(id)` 查本位置的直接原因及剩余条件；`hasHolds` 表示图中仍有直接限制。
 
 宿主按绑定将许可投影给 State 的工作控制，已排队的前置才投影到申请拓扑。需要联合检查时先取 `const plan = graph.preview(change)`，用 `plan.changed` 和 `graph.allowed(id, plan)` 核对预期许可，在 State 预演共同改序与工作限制。任一检查失败就放弃两份预演。串行驱动且不让出执行权时，再各自应用预演；`graph.apply(plan)` 只接受同一实例、同一修订尚未应用的原预演。两个对象不替宿主提供持久化事务；保存确认前不能外发。
 

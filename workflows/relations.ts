@@ -50,6 +50,7 @@ test("暂停不撤需求，晚到的调用与共享者沿完整路径传播；�
   graph.edit({ add: [{ id: "Y", onDemand: true }], needs: [first, second] });
   assert.equal(graph.needed("Y"), true);
   assert.equal(graph.allowed("Y"), false);
+  assert.deepEqual(graph.demands("W"), [first, second]);
   const join = { from: "B", to: "W" };
   assert.deepEqual(graph.edit({ needs: [join] }).changed, ["W", "Y"]);
   assert.equal(graph.allowed("X"), false);
@@ -58,6 +59,7 @@ test("暂停不撤需求，晚到的调用与共享者沿完整路径传播；�
   assert.equal(graph.allowed("Y"), true);
   const restored = Relations.restore(graph.snapshot());
   assert.deepEqual(restored.needs("W"), ["Y"]);
+  assert.deepEqual(restored.demands("W"), [second]);
   assert.deepEqual(restored.edit({ settle: [{ id: "B", ok: false }] }).lost, []);
   assert.equal(restored.needed("Y"), true);
   assert.equal(restored.allowed("Y"), false);
