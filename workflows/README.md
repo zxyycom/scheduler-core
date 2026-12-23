@@ -6,8 +6,8 @@
 
 ## 组合与等待
 
-- [`node workflows/relations.ts`](relations.ts)：在[对象关系](../docs/resources/relations.md)上核对独立等待、共享与晚到需求、同次替换、整组停止后的阻断和恢复。对照工作许可与实际队序。
-- [`node workflows/bulk.ts`](bulk.ts)：比较整列和[按差异改边](../docs/resources/state.md#编辑任务图)的输入、增量、正反查、队序与恢复，核对重复引用、拒绝和最终图上的阻断。再对照工作暂停与申请暂停叠加、后到增额和降额后的等量转交。
+- [`node workflows/relations.ts`](relations.ts)：核对[按位置暂停和结算](../docs/resources/relations.md)。等候不改队序；解除一个来源后其他限制仍生效。对照晚到需求、同次替换、共同停止和恢复。
+- [`node workflows/bulk.ts`](bulk.ts)：给 32 个目标各追加一个观察对象。对比整列替换和[差异编辑](../docs/resources/state.md#编辑任务图)的输入引用数 `refs`、增量字节 `bytes`，核对正反查、队序和恢复。另验重复引用、整组拒绝、失败阻断、两种暂停叠加和降额后等量转交。
 - [`node workflows/resources.ts`](resources.ts)：验证资源映射、汇合路径、循环、溢出与修订隔离。
 - [`node workflows/queue.ts`](queue.ts)：核对[改图与移动](../docs/resources/state.md#调整准入顺序)、预演与重放、[初次超限模式](../docs/resources/state.md#初次超限模式)和调额。重点对照默认选择与策略选择、[暂缓交付](../docs/resources/state.md#接收方还未接回时)与暂停对后项补位的影响。
 - [`node workflows/waiting.ts`](waiting.ts)：对照能独立释放的持有者、长期占用、局部停滞和封闭互等。核对拒绝新申请不改变原票，降额后的停滞不自动撤销。
