@@ -6,6 +6,11 @@ import { waitingCycles, type Shortage } from "./waiting.ts";
 export type UsageStall = QueuedUsage & { reason: "paused" | "external" | "deadlock" | "blocked" };
 export type RegistrationChange = Extract<Change, { kind: "queued" | "preCancelled" }>;
 type Admission = { status: "pending"; need: Uses } | { status: "cancelled" | "exceeded" | "deadlock"; need?: never };
+type RegistrationCandidate = { id: string; need: Uses; held: Uses };
+type CompletionSearch =
+  | { mode: "current"; candidate?: never }
+  | { mode: "cycles"; candidate?: RegistrationCandidate }
+  | { mode: "replay"; candidate: RegistrationCandidate };
 
 function units(uses: Uses, key: string) {
   return Object.hasOwn(uses, key) ? uses[key]! : 0;
@@ -107,27 +112,29 @@ export class UsageQueue {
     // held by this ticket. This also excludes every non-holder.
     if (blocked && Object.keys(held).some(key => this.#byQuota.has(key))) {
       const candidate = { id, need, held };
-      const check = this.#simulateCompletions("cycles", candidate);
-      if (check.cycleMembers?.has(id)) {
-        // Older v2 writers accepted a cycle if returning this ticket alone
-        // could not satisfy another holder's entire multi-pool request.
-        if (source !== "replay") return { status: "deadlock" };
-        const replay = this.#simulateCompletions("replay", candidate);
-        for (const other of replay.remaining.keys()) {
-          const otherNeed = this.#holders.get(other);
-          if (otherNeed && replay.fits(other, otherNeed, held)) return { status: "deadlock" };
-        }
+      const { cycleMembers } = this.#simulateCompletions({ mode: "cycles", candidate });
+      if (cycleMembers?.has(id) && (source === "live" || this.#legacyRejects(candidate))) {
+        return { status: "deadlock" };
       }
     }
     return { status: "pending", need };
   }
 
+  // Older v2 writers accepted a cycle if returning this ticket alone
+  // could not satisfy another holder's entire multi-pool request.
+  #legacyRejects(candidate: RegistrationCandidate) {
+    const { remaining, fits } = this.#simulateCompletions({ mode: "replay", candidate });
+    for (const other of remaining.keys()) {
+      const need = this.#holders.get(other);
+      if (need && fits(other, need, candidate.held)) return true;
+    }
+    return false;
+  }
+
   // Diagnostics never assume a resume or an external release. A rejection
   // needs stronger evidence: even allowing resumption, a shortage must depend
   // on another waiting holder, not just on a resident or the ticket itself.
-  #simulateCompletions(
-    mode: "current" | "cycles" | "replay", candidate?: { id: string; need: Uses; held: Uses },
-  ) {
+  #simulateCompletions({ mode, candidate }: CompletionSearch) {
     // Diagnostics start with all holders. A registration follows only its
     // shortages. The old replay test also asks about holders waiting for us,
     // who need not be reachable in that direction.
@@ -209,8 +216,8 @@ export class UsageQueue {
 
   stalled(): UsageStall[] {
     if (!this.size) return [];
-    const { remaining, fits } = this.#simulateCompletions("current");
-    const check = remaining.size ? this.#simulateCompletions("cycles") : undefined;
+    const { remaining, fits } = this.#simulateCompletions({ mode: "current" });
+    const check = remaining.size ? this.#simulateCompletions({ mode: "cycles" }) : undefined;
     const result: UsageStall[] = [];
     for (const row of this.#active.values()) {
       const { id } = row;

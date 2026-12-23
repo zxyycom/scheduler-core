@@ -122,7 +122,7 @@ import { State } from "../src/state.ts";
   const a = s.select().result!, b = s.select().result!, c = s.select().result!;
   s.queueUsage(a, { gpu: 2 }, "A");
   s.queueUsage(b, { io: 1 }, "B");
-  s.pauseUsage("B");
+  assert.equal(s.pauseUsage("B").result?.status, "paused");
   assert.equal(s.queueUsage(c, { gpu: 1, cpu: 1 }, "C").result.status, "deadlock");
   s.cancelUsage("B");
   assert.equal(s.queueUsage(c, { gpu: 1, cpu: 1 }, "C").result.status, "pending");
@@ -142,10 +142,13 @@ import { State } from "../src/state.ts";
   assert.equal(s.queueUsage(c, { gpu: 4 }, "C").result.status, "deadlock");
   assert.equal(s.pendingUsage(c.id), null);
   assert.equal(s.usage().quotas.gpu.used, 3);
-  // B leaves the wait index while A still holds a share in the same pool.
-  const branch = s.fork();
-  branch.cancelUsage("B");
-  assert.equal(branch.queueUsage(branch.ticket(c.id, c.run)!, { gpu: 4 }, "C").result.status, "pending");
+  // With B still waiting, B and C each need the entire pool. With only
+  // A waiting, A can finish and return its share to C.
+  for (const [cancel, expected] of [["A", "deadlock"], ["B", "pending"]] as const) {
+    const branch = s.fork();
+    assert.equal(branch.cancelUsage(cancel).result?.status, "cancelled");
+    assert.equal(branch.queueUsage(branch.ticket(c.id, c.run)!, { gpu: 4 }, "C").result.status, expected);
+  }
   // One unit less opens exactly one completion chain: A frees C, then C frees B.
   assert.equal(s.queueUsage(c, { gpu: 3 }, "C").result.status, "pending");
   assert.deepEqual(s.stalledUsages(), []);
