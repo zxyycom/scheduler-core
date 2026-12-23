@@ -6,13 +6,13 @@
 
 ## 组合与等待
 
-- [`node workflows/relations.ts`](relations.ts)：核对[按位置暂停和结算](../docs/resources/relations.md)。在长短不同的两条需求路径间切换许可，原图与恢复图中的共享工作都应保持放行，且不在 `changed` 中。另验部分解除、整组拒绝和预演过期。
+- [`node workflows/relations.ts`](relations.ts)：核对[按位置暂停和结算](../docs/resources/relations.md)。在长短两路间切换许可，原图与恢复图中的共享工作都保持放行，不在 `changed` 中。需求方恢复许可时，工作自身的暂停仍有效。另验同一对端点换来源、部分解除、整组拒绝和预演过期。
 - [`node workflows/bulk.ts`](bulk.ts)：给 32 个目标各追加一个观察对象。对比整列替换和[差异编辑](../docs/resources/state.md#编辑任务图)的输入引用数 `refs`、增量字节 `bytes`，核对正反查、队序和恢复。另验重复引用、整组拒绝、失败阻断、两种暂停叠加和降额后等量转交。
 - [`node workflows/resources.ts`](resources.ts)：验证资源映射、汇合路径、循环、溢出与修订隔离。
 - [`node workflows/queue.ts`](queue.ts)：核对[改图与移动](../docs/resources/state.md#调整准入顺序)、预演与重放、[初次超限模式](../docs/resources/state.md#初次超限模式)和调额。对照默认与策略选择、[暂缓交付](../docs/resources/state.md#接收方还未接回时)与暂停时的补位顺序。
-- [`node workflows/waiting.ts`](waiting.ts)：核对[停滞原因](../docs/resources/state.md#诊断停滞)。对照常驻票等量接收前后、环外等待与多池互等、同池不同需求和持有量。另验[旧版登记重放](../docs/resources/state.md#快照与分支)：样本中 E 只等 C，E 空手时可重放 C 的登记，E 持有磁盘份额时则拒绝。
+- [`node workflows/waiting.ts`](waiting.ts)：核对[停滞原因](../docs/resources/state.md#诊断停滞)。对照常驻票等量接收前后、环外等待与多池互等。同池样本中，C、Y 和 X 都要净增 2 份 `p`，未持有 `p` 的 C 和 Y 参与互等，已持有 1 份的 X 只受牵连。另验[旧版登记重放](../docs/resources/state.md#快照与分支)：E 只等 C，E 空手时可重放 C 的登记，持有磁盘份额时则拒绝。
 
-`queue.ts` 还核对[重试依据](../docs/resources/state.md#等待立即调整的重试机会)的复用和失效。GPU 余量 2，两项各竞争 1 份。预演撤销第二项不产生失效键；提交后再试，增 2 仍被拒，改为增 1 则成功。另一池余量下降也可能使跨池竞争者失去资格。
+`queue.ts` 还核对[重试依据](../docs/resources/state.md#等待立即调整的重试机会)。GPU 余量 2，两项各竞争 1 份。预演撤销第二项不产生失效键；提交后再试，增 2 仍被拒，改为增 1 则成功。另验候选声明不变时跨修订复用依赖键；将 CPU 换成磁盘后，CPU 降额只命中旧依据，磁盘降额只命中新依据。
 
 读 `queue.ts` 的单池争用输出时，区分唤醒后逐个重试（`retry`）、按登记顺序排空（`queued`）和整批移动后反序排空（`reverse`）。脚本断言各组的获配次序和最终零占用。先对齐 `grants`，再比较 `attempts`、`retries` 和候选检查数 `checks`。计数从初次取票后开始，`checks` 不衡量改序和保存成本。
 
