@@ -93,6 +93,91 @@ test("同次替换需求没有中间退出，预演、过期修订、未知引�
   assert.equal(graph.revision, initial.revision + 1);
 });
 
+test("同一对端点撤完旧来源再补入新来源，整次提交后才可见；同次结算则拆掉整条边", () => {
+  const graph = new Relations();
+  const pair = { from: "A", to: "W" };
+  const first = { ...pair, source: "1" }, second = { ...pair, source: "2" }, third = { ...pair, source: "3" };
+  graph.edit({ add: [{ id: "A" }, { id: "W", onDemand: true }], needs: [first, pair] });
+  const before = graph.snapshot();
+  const needs = [{ ...first, remove: true }, { ...pair, remove: true }, second, third];
+  const replace = graph.preview({ needs });
+  assert.deepEqual(replace.lost, []);
+  assert.deepEqual(replace.changed, []);
+  assert.equal(replace.revision, before.revision + 1);
+  assert.throws(() => graph.edit({ needs: [...needs, { from: "W", to: "A" }] }), /cycle/);
+  assert.deepEqual(graph.snapshot(), before);
+  graph.apply(replace);
+  assert.deepEqual(graph.demands("A"), [second, third]);
+  assert.deepEqual(graph.needers("W"), ["A"]);
+  const restored = Relations.restore(graph.snapshot());
+  const result = restored.edit({ needs: [pair, { ...second, remove: true }], settle: [{ id: "A", ok: true }] });
+  assert.deepEqual(result.lost, ["W"]);
+  assert.deepEqual(restored.demands("A"), []);
+  assert.deepEqual(restored.needers("W"), []);
+});
+
+test("同次查环只看未解除的条件；预演、拒绝和手动提前解除不会漏改反查", () => {
+  const graph = new Relations();
+  const group = { id: "old", source: "group" };
+  graph.edit({
+    add: ["old", "A", "B", "C"].map(id => ({ id })),
+    holds: [{ ...group, until: ["A", "B"] }, { id: "A", source: "insert", until: "C" }],
+  });
+  const before = graph.snapshot();
+  const settle = [{ id: "A", ok: true }];
+  // A 结算后仍等 C，但 old 不再等 A；只有 B 等 old 才成环。
+  const plan = graph.preview({ settle, holds: [{ id: "C", source: "insert", until: "old" }] });
+  const stale = graph.preview({ settle: [{ id: "B", ok: true }] });
+  assert.throws(() => graph.edit({ settle, holds: [{ id: "B", source: "insert", until: "old" }] }), /cycle/);
+  assert.deepEqual(graph.snapshot(), before);
+  assert.deepEqual(graph.apply(plan).released, []);
+  assert.throws(() => graph.apply(stale), /preview/);
+  assert.deepEqual(graph.holding("old"), [{ source: "group", until: ["B"] }]);
+  const restored = Relations.restore(graph.snapshot());
+  const done = restored.edit({ holds: [{ ...group, remove: true }], settle: [{ id: "B", ok: true }] });
+  assert.deepEqual(done.released, [group]);
+  assert(restored.allowed("old"));
+});
+
+test("改动前后置和等待反查后，同次结算按原项再新增项推进，拒绝不留半条边", () => {
+  const graph = new Relations();
+  const hold = (source: string, until: string) => ({ id: "old", source, until });
+  const manual = { id: "old", source: "manual" };
+  graph.edit({
+    add: [{ id: "P" }, { id: "Q" }, { id: "old" }, { id: "first", observes: ["P"] },
+      { id: "both", observes: ["P", "Q"] }, { id: "requires", dependsOn: ["P"] }],
+    holds: [hold("remove", "P"), hold("keep", "Q"), hold("auto", "P")],
+  });
+  const before = graph.snapshot();
+  const edit = {
+    add: [{ id: "late", observes: ["P"] }],
+    holds: [{ id: "old", source: "remove", remove: true }, hold("short", "P"), manual, hold("new", "Q")],
+    settle: [{ id: "P", ok: false }],
+  };
+  const stale = graph.preview({ settle: [{ id: "Q", ok: true }] });
+  const plan = graph.preview(edit);
+  assert.throws(() => graph.edit({ ...edit, holds: [...edit.holds, { id: "Q", source: "loop", until: "both" }] }), /cycle/);
+  assert.deepEqual(graph.snapshot(), before);
+  assert.deepEqual(graph.successors("P"), ["first", "both", "requires"]);
+  const result = graph.apply(plan);
+  assert.throws(() => graph.apply(stale), /preview/);
+  assert.deepEqual(result.ready, ["first", "late"]);
+  assert.deepEqual(result.blocked, [{ id: "requires", by: "P" }]);
+  assert.deepEqual(result.released, [{ id: "old", source: "remove" }, { id: "old", source: "auto" }]);
+  assert.deepEqual(graph.successors("P"), []);
+  assert.deepEqual(graph.successors("Q"), ["both"]);
+  assert.deepEqual(graph.prerequisites("both"), { dependsOn: [], observes: ["Q"] });
+  assert.deepEqual(graph.holding("old").map(row => row.source), ["keep", "manual", "new"]);
+
+  const restored = Relations.restore(graph.snapshot());
+  const done = restored.edit({ settle: [{ id: "Q", ok: true }] });
+  assert.deepEqual(done.ready, ["both"]);
+  assert.deepEqual(done.released, [{ id: "old", source: "keep" }, { id: "old", source: "new" }]);
+  assert.equal(restored.allowed("old"), false);
+  restored.edit({ holds: [{ ...manual, remove: true }] });
+  assert.equal(restored.hasHolds, false);
+});
+
 test("明确停止优先；失败只阻断成功后继，结束观察等齐；已结束的位置仍保留未到期的整组等待", () => {
   const graph = new Relations();
   graph.edit({
