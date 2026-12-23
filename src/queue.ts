@@ -1,4 +1,4 @@
-import type { Change } from "./delta.ts";
+import type { Change, UsageUpdate } from "./delta.ts";
 import { sameUses, waiting, type Entry, type QueueData, type QueuedUsage, type Registration, type Uses } from "./model.ts";
 import type { Ready } from "./ready.ts";
 import { waitingCycles, type Shortage } from "./waiting.ts";
@@ -25,7 +25,7 @@ function increases(held: Uses, target: Uses): Uses {
 export class UsageQueue {
   #ready: Ready;
   #tasks: ReadonlyMap<string, Entry>;
-  #pools: ReadonlyMap<string, { limit: number; used: number }>;
+  #pools: ReadonlyMap<string, { limit: number }>;
   #suspended: ReadonlySet<string>;
   #history = new Map<string, Registration>();
   #lastGrant = new Map<string, string>();
@@ -34,11 +34,12 @@ export class UsageQueue {
   #active = new Map<string, QueuedUsage>();
   #byQuota = new Map<string, Set<string>>();
   #holders = new Map<string, Uses>();
-  #waitingUnits = new Map<string, number>();
-  readonly residents = new Set<string>();
+  #waiting = new Map<string, { total: number; owners: Set<string> }>();
+  #residents = new Set<string>();
+  #residentUnits = new Map<string, number>();
 
   constructor(
-    ready: Ready, tasks: ReadonlyMap<string, Entry>, pools: ReadonlyMap<string, { limit: number; used: number }>,
+    ready: Ready, tasks: ReadonlyMap<string, Entry>, pools: ReadonlyMap<string, { limit: number }>,
     suspended: ReadonlySet<string>,
   ) {
     this.#ready = ready;
@@ -69,20 +70,21 @@ export class UsageQueue {
 
   #held(id: string) { return this.#tasks.get(id)!.task.uses; }
 
-  #account(totals: Map<string, number>, id: string, sign: 1 | -1 = 1) {
-    for (const [key, amount] of Object.entries(this.#held(id))) {
-      const total = (totals.get(key) ?? 0) + sign * amount;
-      if (total) totals.set(key, total);
-      else totals.delete(key);
+  #accountResident(uses: Uses, sign: 1 | -1) {
+    for (const [key, amount] of Object.entries(uses)) {
+      const total = (this.#residentUnits.get(key) ?? 0) + sign * amount;
+      if (total) this.#residentUnits.set(key, total);
+      else this.#residentUnits.delete(key);
     }
   }
 
-  // Residents can change usage immediately; only pending tickets have
-  // immutable holdings suitable for a persistent subtotal.
-  #residentUnits() {
-    const totals = new Map<string, number>();
-    for (const id of this.residents) this.#account(totals, id);
-    return totals;
+  isResident(id: string) { return this.#residents.has(id); }
+
+  setResident(id: string, resident: boolean) {
+    if (this.isResident(id) === resident) return;
+    if (resident) this.#residents.add(id);
+    else this.#residents.delete(id);
+    this.#accountResident(this.#held(id), resident ? 1 : -1);
   }
 
   checkRegistration({ requestId, id, uses: target, kind }: RegistrationChange, source: "live" | "replay"): Admission {
@@ -91,27 +93,29 @@ export class UsageQueue {
     }
     if (this.#active.has(id)) throw new Error(`Already waiting for usage on ${id}`);
     if (kind === "preCancelled") return { status: "cancelled" };
-    if (this.residents.has(id)) throw new Error(`Resident ${id} cannot promise completion after admission`);
+    if (this.isResident(id)) throw new Error(`Resident ${id} cannot promise completion after admission`);
     const held = this.#held(id);
     const need = increases(held, target);
     let blocked = false;
-    for (const [name, amount] of Object.entries(need)) {
-      const { limit, used } = this.#pools.get(name)!;
+    for (const name of Object.keys(need)) {
+      const { limit } = this.#pools.get(name)!;
       if (target[name]! > limit) return { status: "exceeded" };
-      const waiting = this.#waitingUnits.get(name) ?? 0;
-      if (amount > limit - used && waiting && (this.residents.size || target[name]! > limit - waiting)) blocked = true;
+      const waiting = this.#waiting.get(name);
+      if (waiting && target[name]! > limit - (this.#residentUnits.get(name) ?? 0) - waiting.total) blocked = true;
     }
     // Joining cannot close a cycle unless an existing waiter needs a pool
     // held by this ticket. This also excludes every non-holder.
     if (blocked && Object.keys(held).some(key => this.#byQuota.has(key))) {
-      const check = this.#simulateCompletions(this.#residentUnits(), "cycles", { id, need });
+      const candidate = { id, need, held };
+      const check = this.#simulateCompletions("cycles", candidate);
       if (check.cycleMembers?.has(id)) {
         // Older v2 writers accepted a cycle if returning this ticket alone
         // could not satisfy another holder's entire multi-pool request.
         if (source !== "replay") return { status: "deadlock" };
-        for (const other of check.remaining.keys()) {
+        const replay = this.#simulateCompletions("replay", candidate);
+        for (const other of replay.remaining.keys()) {
           const otherNeed = this.#holders.get(other);
-          if (otherNeed && check.fits(other, otherNeed, held)) return { status: "deadlock" };
+          if (otherNeed && replay.fits(other, otherNeed, held)) return { status: "deadlock" };
         }
       }
     }
@@ -122,48 +126,68 @@ export class UsageQueue {
   // needs stronger evidence: even allowing resumption, a shortage must depend
   // on another waiting holder, not just on a resident or the ticket itself.
   #simulateCompletions(
-    resident: ReadonlyMap<string, number>, mode: "current" | "cycles", candidate?: { id: string; need: Uses },
+    mode: "current" | "cycles" | "replay", candidate?: { id: string; need: Uses; held: Uses },
   ) {
-    const held = new Map(this.#waitingUnits);
-    if (candidate) this.#account(held, candidate.id);
+    // Diagnostics start with all holders. A registration follows only its
+    // shortages. The old replay test also asks about holders waiting for us,
+    // who need not be reachable in that direction.
+    let scope: Map<string, Uses> | undefined;
+    if (candidate) {
+      scope = new Map([[candidate.id, candidate.need]]);
+      if (mode === "replay") for (const key of Object.keys(candidate.held)) {
+        for (const other of this.increasing(key)) {
+          const need = this.#holders.get(other);
+          if (need) scope.set(other, need);
+        }
+      }
+    }
 
-    // Held totals only decrease. Each shortage clears once, at the largest
-    // held total permitting this increase. Keep actual debt after a limit cut.
+    // The candidate is not in the index. Overlay its holdings once, then
+    // keep only totals changed by simulated completions.
+    const held = new Map<string, number>();
+    const totalHeld = (key: string) => held.get(key) ??
+      (this.#waiting.get(key)?.total ?? 0) + (candidate ? units(candidate.held, key) : 0);
     const threshold = (id: string, key: string, n: number) => {
-      const available = this.#pools.get(key)!.limit - (resident.get(key) ?? 0) - n;
-      return mode === "cycles" ? Math.max(available, units(this.#held(id), key)) : available;
+      const available = this.#pools.get(key)!.limit - (this.#residentUnits.get(key) ?? 0) - n;
+      return mode === "current" ? available : Math.max(available, units(this.#held(id), key));
     };
     const remaining = new Map<string, number>();
     const shortages = new Map<string, Shortage[]>();
     const ready: string[] = [];
-    const consider = (id: string, need: Uses) => {
+    for (const [id, need] of scope ?? this.#holders) {
       if (mode === "current" && this.pending(id)?.status === "paused") {
         remaining.set(id, 0);
-        return;
+        continue;
       }
       let count = 0;
       for (const [key, n] of Object.entries(need)) {
         const maxHeld = threshold(id, key, n);
-        if ((held.get(key) ?? 0) <= maxHeld) continue;
+        if (totalHeld(key) <= maxHeld) continue;
         let bucket = shortages.get(key);
-        if (!bucket) shortages.set(key, bucket = []);
+        if (!bucket) {
+          shortages.set(key, bucket = []);
+          // Totals only decrease. On the first actual shortage, append
+          // every owner to this iteration; a pool that fits need not expand.
+          if (scope) for (const owner of this.#waiting.get(key)?.owners ?? []) {
+            scope.set(owner, this.#holders.get(owner)!);
+          }
+        }
         bucket.push({ taskId: id, maxHeld });
         count++;
       }
       if (count) remaining.set(id, count);
       else ready.push(id);
-    };
-    for (const [id, need] of this.#holders) consider(id, need);
-    if (candidate) consider(candidate.id, candidate.need);
+    }
     if (ready.length) {
       for (const bucket of shortages.values()) bucket.sort((a, b) => a.maxHeld - b.maxHeld);
     }
     for (const id of ready) {
       // Completion returns the original holdings, not the entire target.
       for (const [key, n] of Object.entries(this.#held(id))) {
-        const total = held.get(key)! - n;
-        held.set(key, total);
         const bucket = shortages.get(key);
+        if (scope && !bucket) continue;
+        const total = totalHeld(key) - n;
+        held.set(key, total);
         while (bucket?.length && bucket[bucket.length - 1]!.maxHeld >= total) {
           const next = bucket.pop()!.taskId;
           const count = remaining.get(next)! - 1;
@@ -176,7 +200,7 @@ export class UsageQueue {
       }
     }
     const fits = (id: string, demand: Uses, without?: Uses) => Object.entries(demand).every(([key, n]) =>
-      (held.get(key) ?? 0) - (without ? units(without, key) : 0) <= threshold(id, key, n));
+      totalHeld(key) - (without ? units(without, key) : 0) <= threshold(id, key, n));
     const cycleMembers = mode === "cycles" && remaining.size > 1 && (!candidate || remaining.has(candidate.id))
       ? waitingCycles(remaining.keys(), shortages, id => this.#held(id))
       : undefined;
@@ -185,9 +209,8 @@ export class UsageQueue {
 
   stalled(): UsageStall[] {
     if (!this.size) return [];
-    const resident = this.#residentUnits();
-    const { remaining, fits } = this.#simulateCompletions(resident, "current");
-    const check = remaining.size ? this.#simulateCompletions(resident, "cycles") : undefined;
+    const { remaining, fits } = this.#simulateCompletions("current");
+    const check = remaining.size ? this.#simulateCompletions("cycles") : undefined;
     const result: UsageStall[] = [];
     for (const row of this.#active.values()) {
       const { id } = row;
@@ -235,9 +258,13 @@ export class UsageQueue {
     if (!group) this.#byTask.set(id, group = new Set());
     group.add(requestId);
     if (!need) return request;
-    if (Object.keys(this.#held(id)).length) {
-      this.#holders.set(id, need);
-      this.#account(this.#waitingUnits, id);
+    const held = Object.entries(this.#held(id));
+    if (held.length) this.#holders.set(id, need);
+    for (const [key, amount] of held) {
+      let pool = this.#waiting.get(key);
+      if (!pool) this.#waiting.set(key, pool = { total: 0, owners: new Set() });
+      pool.total += amount;
+      pool.owners.add(id);
     }
     for (const key of Object.keys(need)) {
       let bucket = this.#byQuota.get(key);
@@ -258,7 +285,14 @@ export class UsageQueue {
     const need = this.pendingNeed(row.request);
     this.#ready.leave(id);
     this.#active.delete(id);
-    if (this.#holders.delete(id)) this.#account(this.#waitingUnits, id, -1);
+    if (this.#holders.delete(id)) {
+      for (const [key, amount] of Object.entries(this.#held(id))) {
+        const pool = this.#waiting.get(key)!;
+        pool.total -= amount;
+        pool.owners.delete(id);
+        if (!pool.total) this.#waiting.delete(key);
+      }
+    }
     for (const key of Object.keys(need)) {
       const bucket = this.#byQuota.get(key);
       if (bucket?.delete(id) && !bucket.size) this.#byQuota.delete(key);
@@ -268,11 +302,19 @@ export class UsageQueue {
 
   // An immediate usage change can legitimately supersede the last grant.
   // Preserve that fact for validation without changing the original receipt.
-  replace(id: string, replacedAt: number) {
-    const key = this.#lastGrant.get(id);
-    if (!key) return;
-    const row = this.#history.get(key)!;
-    if (!row.replacedAt) this.#history.set(key, { ...row, replacedAt });
+  replaceUsage(update: readonly UsageUpdate[], replacedAt: number) {
+    for (const { id } of update) {
+      if (this.isResident(id)) this.#accountResident(this.#held(id), -1);
+      const key = this.#lastGrant.get(id);
+      if (!key) continue;
+      const row = this.#history.get(key)!;
+      if (!row.replacedAt) this.#history.set(key, { ...row, replacedAt });
+    }
+    // Even a net-zero transfer can change the resident share. Subtract
+    // all old shares first so a receiver-first batch stays in safe integers.
+    if (this.#residents.size) for (const { id, uses } of update) {
+      if (this.isResident(id)) this.#accountResident(uses, 1);
+    }
   }
 
   drop(id: string) {
@@ -285,18 +327,18 @@ export class UsageQueue {
   }
 
   snapshot(): QueueData | undefined {
-    if (!this.used && !this.residents.size) return;
-    return { requests: [...this.#history.values()], retired: [...this.#retired], residents: [...this.residents] };
+    if (!this.used && !this.#residents.size) return;
+    return { requests: [...this.#history.values()], retired: [...this.#retired], residents: [...this.#residents] };
   }
 
   restore(data: QueueData, revision: number) {
     this.#retired = new Set(data.retired);
     if (this.#retired.size !== data.retired.length) throw new Error("Duplicate retired usage request");
     for (const id of data.residents) {
-      if (this.residents.has(id) || this.#tasks.get(id)?.status !== "running") {
+      if (this.isResident(id) || this.#tasks.get(id)?.status !== "running") {
         throw new Error(`Invalid resident ${id}`);
       }
-      this.residents.add(id);
+      this.setResident(id, true);
     }
     let lastTime = 0;
     const lastChange = new Map<string, number>();
@@ -346,7 +388,7 @@ export class UsageQueue {
         // A limit cut can stall a valid queue. Do not repeat the original
         // deadlock check against the new balances when rebuilding it.
         need = increases(entry.task.uses, uses);
-        if (entry.status !== "running" || this.residents.has(id) ||
+        if (entry.status !== "running" || this.isResident(id) ||
             Object.keys(need).some(key => uses[key]! > this.#pools.get(key)!.limit)) {
           throw new Error(`Invalid pending usage request ${requestId}`);
         }

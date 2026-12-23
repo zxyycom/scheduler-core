@@ -937,14 +937,11 @@ export class State {
 
   #resident(id: string, run: string, resident: boolean): Plan<void> {
     if (!this.ticket(id, run)) throw new Error(`Invalid resident execution for ${id}`);
-    if (this.#queue.residents.has(id) === resident) return { change: null, result: undefined };
+    if (this.#queue.isResident(id) === resident) return { change: null, result: undefined };
     if (this.#queue.pending(id)) throw new Error(`Cancel the pending usage request on ${id} first`);
     return {
       change: { kind: "resident", id, run, resident },
-      publish: () => {
-        if (resident) this.#queue.residents.add(id);
-        else this.#queue.residents.delete(id);
-      },
+      publish: () => this.#queue.setResident(id, resident),
     };
   }
 
@@ -1147,9 +1144,9 @@ export class State {
     return {
       change: { kind: "usage", update: Object.freeze(update) },
       publish: () => {
+        if (!granting) this.#queue.replaceUsage(update, this.#revision + 1);
         for (const { id, uses } of update) {
           const entry = this.#entry(id);
-          if (!granting) this.#queue.replace(id, this.#revision + 1);
           const next = definition({ id, uses }, entry.task);
           this.#index(id, entry.task, next);
           entry.task = next;
@@ -1180,7 +1177,7 @@ export class State {
       publish: () => {
         const pending = this.#queue.pending(id);
         if (pending) this.#queue.transition(pending.requestId, "cancelled", this.#revision + 1);
-        this.#queue.residents.delete(id);
+        this.#queue.setResident(id, false);
         this.#running.delete(id);
         for (const key of distinct(entry.task.mutex)) {
           this.#locks.delete(key);

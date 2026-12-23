@@ -29,6 +29,7 @@ import { State } from "../src/state.ts";
   s.cancelUsage("replace");
   assert.equal(s.queueUsage(b, { gpu: 1 }, "later").result.status, "pending");
   s.settle(a);
+  assert.deepEqual(s.stalledUsages(), []);
   assert.equal(s.admit().result?.id, "c");
 }
 
@@ -40,10 +41,12 @@ import { State } from "../src/state.ts";
     { id: "cpu", uses: { cpu: 1 } },
     { id: "gpu", uses: { gpu: 1 } },
     { id: "external", uses: { gpu: 1 } },
+    { id: "resident" },
   ] });
   const a = s.select().result!;
   const b = s.select().result!;
   const c = s.select().result!;
+  const resident = s.select().result!;
   s.queueUsage(a, { gpu: 1 }, "A");
   const base = s.snapshot();
   const mark = s.setResident(c, true);
@@ -55,6 +58,18 @@ import { State } from "../src/state.ts";
     assert.deepEqual(state.snapshot(), s.snapshot());
   }
   s.setResident(c, false);
+  // A net-zero transfer changes who can release the spare unit, but only on commit.
+  s.setResident(resident, true);
+  const move = s.setUsage([
+    { ticket: c, uses: {} }, { ticket: resident, uses: { gpu: 1 } },
+  ], { preview: true });
+  assert(move);
+  const wait = s.queueUsage(b, { cpu: 1 }, "B", { preview: true });
+  assert(wait);
+  s.apply(move);
+  assert.throws(() => s.apply(wait), /unused preview/);
+  assert.equal(s.queueUsage(b, { cpu: 1 }, "B").result.status, "deadlock");
+  assert(s.setUsage([{ ticket: resident, uses: {} }, { ticket: c, uses: { gpu: 1 } }]).result.ok);
   assert.equal(s.queueUsage(b, { cpu: 1 }, "B").result.status, "pending");
   assert.equal(s.admit().result, null);
   // A later cut can stall existing requests without invalidating either
@@ -83,6 +98,37 @@ import { State } from "../src/state.ts";
   assert.deepEqual(s.usage().quotas, { cpu: { limit: 1, used: 1 }, gpu: { limit: 2, used: 1 } });
 }
 
+// Crediting the receiver first would round max + 2 down by one,
+// making a full pool look as if it could satisfy the waiter.
+{
+  const max = Number.MAX_SAFE_INTEGER;
+  const s = new State({ limits: { p: max } });
+  s.edit({ add: [{ id: "from", uses: { p: max } }, { id: "to" }, { id: "waiter" }] });
+  const from = s.select().result!, to = s.select().result!, waiter = s.select().result!;
+  s.setResident(from, true);
+  s.setResident(to, true);
+  s.queueUsage(waiter, { p: 1 }, "one");
+  assert(s.setUsage([{ ticket: to, uses: { p: 2 } }, { ticket: from, uses: { p: max - 2 } }]).delta);
+  assert.deepEqual(reasons(s), { one: "external" });
+}
+
+// One GPU is free for C, but A needs both. Resuming B cannot break
+// C -> A -> B -> C; cancelling B lets its original ticket finish.
+{
+  const s = new State({ limits: { cpu: 1, gpu: 2, io: 1 } });
+  s.edit({ add: [
+    { id: "A", uses: { cpu: 1 } }, { id: "B", uses: { gpu: 1 } }, { id: "C", uses: { io: 1 } },
+  ] });
+  const a = s.select().result!, b = s.select().result!, c = s.select().result!;
+  s.queueUsage(a, { gpu: 2 }, "A");
+  s.queueUsage(b, { io: 1 }, "B");
+  s.pauseUsage("B");
+  assert.equal(s.queueUsage(c, { gpu: 1, cpu: 1 }, "C").result.status, "deadlock");
+  s.cancelUsage("B");
+  assert.equal(s.queueUsage(c, { gpu: 1, cpu: 1 }, "C").result.status, "pending");
+  assert.deepEqual(s.stalledUsages(), []);
+}
+
 // Eliminating the first holder is not enough: after it finishes the two
 // remaining holders would each need three more units, with only two free.
 {
@@ -96,6 +142,10 @@ import { State } from "../src/state.ts";
   assert.equal(s.queueUsage(c, { gpu: 4 }, "C").result.status, "deadlock");
   assert.equal(s.pendingUsage(c.id), null);
   assert.equal(s.usage().quotas.gpu.used, 3);
+  // B leaves the wait index while A still holds a share in the same pool.
+  const branch = s.fork();
+  branch.cancelUsage("B");
+  assert.equal(branch.queueUsage(branch.ticket(c.id, c.run)!, { gpu: 4 }, "C").result.status, "pending");
   // One unit less opens exactly one completion chain: A frees C, then C frees B.
   assert.equal(s.queueUsage(c, { gpu: 3 }, "C").result.status, "pending");
   assert.deepEqual(s.stalledUsages(), []);
@@ -137,7 +187,7 @@ function reasons(state: State) {
 // A limit cut strands A and B. D holding an otherwise unused resource
 // cannot turn D -> C -> A <-> B into a cycle involving C.
 for (const extra of [false, true]) {
-  const s = new State({ limits: { cpu: 1, gpu: 2, io: 1, spare: 1 } });
+  const s = new State({ limits: { cpu: 1, gpu: 2, io: 1, spare: 1, disk: 1 } });
   s.edit({ add: [
     { id: "A", uses: { cpu: 1 } }, { id: "B", uses: { gpu: 1 } },
     { id: "C", uses: { io: 1 } }, { id: "D", uses: { spare: 1 } },
@@ -153,18 +203,31 @@ for (const extra of [false, true]) {
   assert.equal(rejected.result.status, "deadlock");
   assert.equal(rejected.delta, null);
   assert.deepEqual(s.snapshot(), base);
-  const history = deltaFor(base.revision, base.identity, {
-    kind: "queued", requestId: "C", ...c, uses: { spare: 1 },
-  }, false);
+  function replay(state: State) {
+    const before = state.snapshot();
+    const history = deltaFor(before.revision, before.identity, {
+      kind: "queued", requestId: "C", ...c, uses: { spare: 1 },
+    }, false);
+    return State.restore(before, [history]);
+  }
   if (extra) {
     // Older v2 writers admitted this request. Ending A and B cannot
     // resolve it, and replay must not silently cancel either C or D.
-    const old = State.restore(base, [history]);
+    const old = replay(s);
     old.settle(old.ticket("A", a.run)!);
     old.settle(old.ticket("B", b.run)!);
     assert.equal(old.admit().delta, null);
     assert.deepEqual(reasons(old), { C: "deadlock", D: "deadlock" });
-  } else assert.throws(() => State.restore(base, [history]), /empty state transition/);
+    // C does not depend on E. Returning C alone would unblock E, but
+    // the old rejection rule only counted waiters with holdings.
+    for (const holds of [false, true]) {
+      const branch = s.fork();
+      branch.add({ id: "E", uses: holds ? { disk: 1 } : {} });
+      assert.equal(branch.queueUsage(branch.select().result!, { io: 1 }, "E").result.status, "pending");
+      if (holds) assert.throws(() => replay(branch), /empty state transition/);
+      else assert.equal(replay(branch).pendingUsage("C")?.status, "pending");
+    }
+  } else assert.throws(() => replay(s), /empty state transition/);
   const tail = s.queueUsage(c, { cpu: 1 }, "C");
   assert.equal(tail.result.status, "pending");
   const restored = State.restore(base, [tail.delta]);
