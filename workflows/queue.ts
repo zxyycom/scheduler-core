@@ -227,15 +227,17 @@ const order = (state: State) => state.admissionQueue().entries.map(row => row.id
   s.queueUsage(a, { gpu: 1, disk: 1 }, "first");
   const base = s.snapshot();
   assert.throws(() => Reflect.apply(s.setUsageWithRetry, s, [b, { gpu: 1 }, { preview: true }]), TypeError);
-  const plain = s.setUsage(b, { gpu: 2 });
-  const { retry, ...attempt } = s.setUsageWithRetry(b, { gpu: 2 });
-  assert.deepEqual(attempt, plain);
-  assert(retry && Object.isFrozen(retry) && retry.every(Object.isFrozen));
+  const { retry } = s.setUsageWithRetry(b, { gpu: 2 });
+  assert(retry?.length === 1 && Object.isFrozen(retry) && Object.isFrozen(retry[0]));
   assert.deepEqual(s.snapshot(), base);
   const disk = s.setLimit("disk", 2).delta!;
   assert(![...s.usageRetryChanges(disk, [])].some(key => retry.flat().includes(key)));
   s.queueUsage(d, { gpu: 1, cpu: 1 }, "second");
-  const both = s.setUsageWithRetry(b, { gpu: 1, cpu: 1 }).retry;
+  // A plain attempt caches only the amounts. The next attempt must still
+  // supply usable keys for the same denial, not just a frozen empty list.
+  const plain = s.setUsage(b, { gpu: 1, cpu: 1 });
+  const { retry: both, ...attempt } = s.setUsageWithRetry(b, { gpu: 1, cpu: 1 });
+  assert.deepEqual(attempt, plain);
   const checked = s.admissionChecks;
   const gpu = s.setUsageWithRetry(b, { gpu: 1 }).retry;
   const cpu = s.setUsageWithRetry(b, { cpu: 1 }).retry;
@@ -246,13 +248,15 @@ const order = (state: State) => state.admissionQueue().entries.map(row => row.id
   const cancel = s.cancelUsage("second", { preview: true })!;
   assert.deepEqual([...s.usageRetryChanges(cancel, [])], []);
   const changes = [...s.usageRetryChanges(s.apply(cancel).delta!, [])];
-  assert(changes.some(key => gpu.flat().includes(key)));
+  assert(changes.some(key => cpu[0].includes(key))); // D contributes to both CPU and GPU.
   assert(!changes.some(key => retry.flat().includes(key)));
   assert(!s.setUsage(b, { gpu: 2 }).result.ok);
-  assert(s.setUsage(b, { gpu: 1 }).result.ok);
-  // CPU is physically short, so removing the GPU claim alone cannot help.
-  const mixed = s.setUsageWithRetry(b, { gpu: 2, cpu: 2 });
+  assert(s.setUsageWithRetry(b, { gpu: 1 }).result.ok);
+  // CPU is occupied, not over the limit. Removing A's GPU claim alone cannot help.
+  assert(s.setUsage(d, { cpu: 1 }).result.ok);
+  const mixed = s.setUsageWithRetry(b, { gpu: 2, cpu: 1 });
   assert(!mixed.result.ok && mixed.retry === undefined);
+  assert.deepEqual(mixed.result.reasons.map(r => [r.name, r.queued]).sort(), [["cpu", undefined], ["gpu", 1]]);
 }
 
 // Every edit makes the initial contender ineligible without returning any
@@ -276,7 +280,8 @@ const order = (state: State) => state.admissionQueue().entries.map(row => row.id
     const ticket = x.ticket(worker.id, worker.run)!;
     const { result, retry } = x.setUsageWithRetry(ticket, { gpu: 1 });
     assert(!result.ok && retry);
-    assert([...x.usageRetryChanges(edit(x)!, pools)].some(key => retry.flat().includes(key)));
+    const delta = edit(x)!;
+    assert([...x.usageRetryChanges(delta, pools)].some(key => retry.flat().includes(key)), JSON.stringify(delta.change));
     assert(x.setUsage(ticket, { gpu: 1 }).result.ok);
   }
 }

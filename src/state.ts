@@ -24,11 +24,12 @@ export type Ticket = Readonly<{ id: string; run: string }>;
 export type UsageRequest = Readonly<{ ticket: Ticket; uses: Uses }>;
 type Shortage = QuotaReason<number | string>;
 export type UsageResult = { ok: true } | { ok: false; paused?: true; reasons: Shortage[] };
+// One blocked pool's contributors. Other pools can share the same frozen lists of invalidation keys.
+export type UsageRetry = readonly (readonly string[])[];
 
 type Pool = { limit: number; used: number };
 type Bucket = Map<string, number>;
-type Retry = readonly (readonly string[])[];
-type Claims = { total: number; contributors: Candidate[] } | { total: number; retry: Retry };
+type Claims = number | { total: number; contributors: Candidate[] } | { total: number; retry: UsageRetry };
 type Delivery = { unavailable: Map<string, string>; deferred: string[]; claims: Bucket };
 type Mode = Preview | undefined;
 type SingleUsage<P extends Mode> = [ticket: Ticket, uses: Uses, mode?: P];
@@ -68,8 +69,8 @@ export class State {
   #queue = new UsageQueue(this.#ready, this.#tasks, this.#pools, this.#suspended);
   #initial: InitialCapacity;
   #overCapacity = new Set<string>();
-  #claims = new Map<string, number | Claims>();
-  #retryFacts: Map<Candidate, Retry[number]> | undefined;
+  #claims = new Map<string, Claims>();
+  #retryFacts: Map<Candidate, UsageRetry[number]> | undefined;
   #admissionChecks = 0;
   #run = 0;
   #revision = 0;
@@ -1042,13 +1043,13 @@ export class State {
   // Protect immediately eligible claims without dispatching a task from
   // setUsage. Cache the contenders' total for this pool and revision. A host
   // can drain admit() to resolve mutually exclusive claims and use any slack.
-  #claimed(name: string, balance: number, checked?: Map<Candidate, boolean>, proveAbove?: number) {
+  #claimed(name: string, balance: number, checked?: Map<Candidate, boolean>, retryAbove?: number) {
     const cached = this.#claims.get(name);
     if (typeof cached === "object") return cached.total;
     // A prior plain setUsage cached just the amount. Only revisit it if
     // that amount actually denies a caller asking for retry evidence.
-    if (cached !== undefined && (proveAbove === undefined || cached <= proveAbove)) return cached;
-    const contributors: Candidate[] | undefined = proveAbove === undefined ? undefined : [];
+    if (cached !== undefined && (retryAbove === undefined || cached <= retryAbove)) return cached;
+    const contributors: Candidate[] | undefined = retryAbove === undefined ? undefined : [];
     let total = 0;
     const count = (id: string) => {
       const entry = this.#ready.candidate(id);
@@ -1080,43 +1081,38 @@ export class State {
 
   // The same candidate can contribute to many different pools. Expand its
   // constraints only once. A replacement declares only its net increases.
-  #retryKeys({ task }: Candidate) {
-    const keys = new Set([`task:${task.id}`]);
-    for (const name of Object.keys(task.uses)) keys.add(`quota:${name}`);
-    for (const name of task.requires) keys.add(`condition:${name}`);
-    for (const name of task.mutex) keys.add(`mutex:${name}`);
-    return Object.freeze([...keys]);
+  #retryKeys(candidate: Candidate) {
+    const facts = this.#retryFacts ??= new Map<Candidate, UsageRetry[number]>();
+    const cached = facts.get(candidate);
+    if (cached) return cached;
+    const { task } = candidate;
+    const keys = [`task:${task.id}`];
+    for (const name of Object.keys(task.uses)) keys.push(`quota:${name}`);
+    for (const name of distinct(task.requires)) keys.push(`condition:${name}`);
+    for (const name of distinct(task.mutex)) keys.push(`mutex:${name}`);
+    facts.set(candidate, Object.freeze(keys));
+    return keys;
   }
 
-  #retryProof(contributors: Candidate[]) {
-    const facts = this.#retryFacts ??= new Map<Candidate, Retry[number]>();
-    const proof = contributors.map(candidate => {
-      const cached = facts.get(candidate);
-      if (cached) return cached;
-      const keys = this.#retryKeys(candidate);
-      facts.set(candidate, keys);
-      return keys;
-    });
-    return Object.freeze(proof);
+  #retryProof(name: string) {
+    const claim = this.#claims.get(name);
+    if (typeof claim !== "object") throw new Error(`Missing retry evidence for quota ${name}`);
+    if ("retry" in claim) return claim.retry;
+    const retry = Object.freeze(claim.contributors.map(candidate => this.#retryKeys(candidate)));
+    this.#claims.set(name, { total: claim.total, retry });
+    return retry;
   }
 
   // The host still watches every reported pool and the caller's own
   // suspension. If any real balance is short, no additional proof is needed.
-  setUsageWithRetry(ticket: Ticket, uses: Uses): Commit<UsageResult> & { retry?: Retry } {
+  setUsageWithRetry(ticket: Ticket, uses: Uses): Commit<UsageResult> & { retry?: UsageRetry } {
     if (arguments.length > 2) throw new TypeError("setUsageWithRetry: unexpected argument");
     const commit = this.#mutate(undefined, () =>
-      this.#setUsage([this.#usageUpdate(ticket, uses, "setUsage")], { retry: true }));
+      this.#setUsage([this.#usageUpdate(ticket, uses, "setUsageWithRetry")], { retry: true }));
     const { result } = commit;
     if (result.ok || !result.reasons.length || result.reasons.some(reason => !reason.queued)) return commit;
 
-    const { name } = result.reasons[0];
-    let claim = this.#claims.get(name);
-    if (typeof claim !== "object") throw new Error(`Missing retry evidence for quota ${name}`);
-    if ("contributors" in claim) {
-      claim = { total: claim.total, retry: this.#retryProof(claim.contributors) };
-      this.#claims.set(name, claim);
-    }
-    return { ...commit, retry: claim.retry };
+    return { ...commit, retry: this.#retryProof(result.reasons[0].name) };
   }
 
   // Consume a live commit before cleaning up its tasks or request history.
@@ -1200,9 +1196,10 @@ export class State {
     let paused = false;
     // A transfer may exceed the safe integer range midway, even when its net change is zero.
     const net = new Map<string, bigint>();
+    const singlePath = retry ? "setUsageWithRetry" : "setUsage";
     for (const [i, row] of requests.entries()) {
       const { id, uses } = row;
-      const path = batchPath ? `${batchPath}[${i}]` : "setUsage";
+      const path = batchPath ? `${batchPath}[${i}]` : singlePath;
       if (seen.has(id)) throw new Error(`${path}: duplicate target ${id}`);
       seen.add(id);
       const before = this.#entry(id).task.uses;
