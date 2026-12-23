@@ -76,6 +76,28 @@ function ids(prefix: string, count: number) {
   assert.equal(replay.admit().result?.id, "c");
 }
 
+// A predecessor's reported status includes both pause sources even when
+// it appears only as the reason another task is waiting.
+{
+  const s = new State();
+  s.edit({
+    add: [{ id: "P" }, { id: "Q", dependsOn: ["P"] }, { id: "O", observes: ["P"] }],
+    control: { pause: ["P"] },
+  });
+  function check(status: "paused" | "pending") {
+    assert.equal(s.get("P")!.status, status);
+    const queue = s.admissionQueue().entries;
+    for (const [id, kind] of [["Q", "dependsOn"], ["O", "observes"]] as const) {
+      const expected = [{ kind, id: "P", status }];
+      assert.deepEqual(s.diagnose(id), expected);
+      assert.deepEqual(queue.find(row => row.id === id)!.reasons, expected);
+    }
+  }
+  check("paused");
+  s.control({ resume: ["P"] });
+  check("pending");
+}
+
 // One decision over a new start, an existing wait and a later increase.
 // Both direct pauses must survive removing the work restriction.
 {

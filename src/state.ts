@@ -706,7 +706,7 @@ export class State {
     if (!waiting(status) && status !== "blocked") return;
     for (const kind of ["dependsOn", "observes"] as const) {
       for (const id of distinct(task[kind])) {
-        const other = this.#entry(id).status;
+        const other = this.#effective(this.#entry(id)).status;
         if (waiting(other) || other === "running" || (kind === "dependsOn" && unsuccessful(other))) {
           yield { kind, id, status: other };
         }
